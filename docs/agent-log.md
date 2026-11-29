@@ -14,6 +14,17 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-11-29 20:40 · opencode · 打包并发布 v0.3.2（草稿待审）
+
+- 改：同步 `Cargo.toml` / `Cargo.lock`、`crates/mio-app/tauri.conf.json`、`tools/check-shipped.mjs`、三份 README 徽章至 `0.3.2`。
+- 验证：`./tools/build-app.sh` 与 `tauri build --features asio --bundles nsis` 成功（安装包 4.77 MiB）；静默安装覆盖升级后，
+  装机版 `check-shipped.mjs` 21 项全过（含 `0.3.2`、ASIO 编入、cover 列、inspector、`get_cover_thumbnails`）。
+  未重跑 Rust 全量测试（本轮仅改版本号，搜索改动在 10:40 条目已验）。
+- 发布：tag `v0.3.2` 已推；GitHub release 以**草稿 + 预发布**存在，附 `Mio-Sound-Manager_0.3.2_x64-setup.exe`、
+  `LICENSE`、`THIRD-PARTY-NOTICES.md`。说明只有一行「优化了部分情况下搜索速度」，等用户审阅后手动发布。
+- 遗留：草稿未发布。首次跑 `check-shipped` 时 cover 列报失败，原因是本机旧配置 `mio:column-hidden` 里藏着 `cover`，
+  不是打包问题；已临时改回并复原。
+
 ## 2026-11-29 10:40 · opencode · 1M 库宽前缀搜索：计数去 JOIN + 命中率分流走查 + 命中集物化
 
 - 改：`crates/mio-index/src/db.rs`。三处，按当时 `docs/todo-search-perf.md` 的两处缺陷 + 一处加做：
