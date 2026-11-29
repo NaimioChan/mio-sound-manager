@@ -261,7 +261,13 @@ pub enum SortDir {
 
 /// Filters the UI can combine. Every field is optional; the default searches
 /// everything.
-#[derive(Debug, Clone, Default)]
+///
+/// `PartialEq` is what the count memo keys on, through [`SearchParams::filter_key`].
+/// Deriving it (rather than comparing field by field at the call site) means a
+/// field added later is part of the key without anyone remembering to add it —
+/// the failure mode of a hand-written comparison is a page served with the
+/// previous filter's count, which looks like a wrong total rather than a bug.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchParams {
     pub query: String,
     pub max_duration: Option<f64>,
@@ -301,6 +307,21 @@ impl SearchParams {
             limit: 50,
             ..Default::default()
         }
+    }
+
+    /// The same filter without a page: everything the row set depends on, and
+    /// nothing about which slice of it is being read.
+    ///
+    /// The count memo is keyed on this. Paging is deliberately excluded — the
+    /// count is the whole point of sharing one result across scroll frames — and
+    /// so is the sort, because the count does not read the order.
+    pub fn filter_key(&self) -> Self {
+        let mut key = self.clone();
+        key.limit = 0;
+        key.offset = 0;
+        key.sort_by = None;
+        key.sort_dir = None;
+        key
     }
 }
 
@@ -345,10 +366,68 @@ fn trigram_query(raw: &str) -> Option<String> {
     (text.chars().count() >= 3).then(|| format!("\"{}\"", text.replace('"', "\"\"")))
 }
 
+/// Which physical shape a paged query takes. Both return the same rows in the
+/// same order; they differ only in how much of the index SQLite has to touch.
+///
+/// Measured on a 1,006,569-row library with `limit 500` (the full table and the
+/// rejected alternatives are in `docs/index.md`, "搜索的分页形状"):
+///
+/// | query | hits | `Sort` | `Walk` |
+/// | --- | --- | --- | --- |
+/// | `kick` | 2.4% | 36 ms | 24 ms |
+/// | `01` | 27.9% | 1504 ms | 128 ms |
+/// | `wav` | 96.9% | 3703 ms | 422 ms |
+/// | `s` | 95.8% | 4210 ms | 1369 ms |
+/// | `kick` + `category=Foley` | 0.03% | 20 ms | 391 ms |
+/// | `kick` + `favorite=1` | 0.0002% | 14 ms | 347 ms |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageShape {
+    /// `sounds_fts JOIN sounds`, `ORDER BY`, then `LIMIT/OFFSET`. SQLite
+    /// materialises every hit id and sorts the lot through a temp B-tree.
+    Sort,
+    /// Walk `idx_filename` in order and test each row for membership, stopping
+    /// once `offset + limit` rows are in hand. No temp sort at all.
+    Walk,
+}
+
+/// A hit rate below this keeps the `Sort` shape.
+///
+/// The walk has to reach `(offset + limit) / rate` rows down `idx_filename`
+/// before it has enough, so a narrow hit set makes it scan the whole table to
+/// fill one page: `kick` + `category=Foley` is 0.03% and the walk costs 391 ms
+/// against 20 ms for the sort. The cross-over was measured between 0.2% and
+/// 0.25%; 0.25% is the safe side of it.
+const WALK_MIN_HIT_RATE: f64 = 0.0025;
+
+/// A `Walk` shape that would have to scan more rows than this keeps `Sort`.
+///
+/// The hit rate alone is not enough: at 2% selectivity a page at offset 20,000
+/// needs 988k rows of index walk and costs 660 ms against 290 ms for the sort,
+/// while the same 2% at offset 0 needs 24k rows and wins 5x. This cap is the
+/// offset term of the same measurement, in the units the cost actually scales
+/// with.
+const WALK_MAX_SCAN_ROWS: f64 = 200_000.0;
+
+/// A count of one filter, kept so the page query can decide its shape without
+/// paying for the count again. The renderer asks for the count and then the
+/// first page of the same filter, so this turns two full scans into one.
+struct CountMemo {
+    key: SearchParams,
+    index_version: i64,
+    count: u64,
+}
+
 pub struct IndexDb {
     conn: Connection,
     root: PathBuf,
     _library_lock: Option<Arc<std::fs::File>>,
+    /// `idx_filename` is what makes the `Walk` shape possible, and `INDEXED BY`
+    /// on a missing index is a hard error rather than a slow query. The index is
+    /// created on every open and never dropped by `begin_bulk`, so this is a
+    /// constant for the life of the connection; it is read rather than assumed
+    /// because "another connection dropped it" has already bitten `summary`.
+    filename_index: bool,
+    count_memo: Mutex<Option<CountMemo>>,
 }
 
 static LIBRARY_LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<std::fs::File>>>> =
@@ -518,6 +597,8 @@ impl IndexDb {
             conn,
             root,
             _library_lock: None,
+            filename_index: false,
+            count_memo: Mutex::new(None),
         };
         db.create_base_schema()?;
         db.migrate(backfill)?;
@@ -544,6 +625,7 @@ impl IndexDb {
             db.rebuild_trigram_fts()?;
             db.set_meta("trigram_version", "1")?;
         }
+        db.filename_index = db.has_index("idx_filename")?;
         Ok(db)
     }
 
@@ -699,6 +781,22 @@ impl IndexDb {
             [],
             |r| r.get(0),
         )?)
+    }
+
+    /// Whether a named index exists on this connection right now.
+    ///
+    /// `INDEXED BY` against a missing index is a hard error, not a fallback, so
+    /// the `Walk` shape is only ever built when this says yes.
+    fn has_index(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn end_scan(&mut self) -> Result<()> {
@@ -1950,16 +2048,215 @@ impl IndexDb {
     }
 
     pub fn search(&self, params: &SearchParams) -> Result<Vec<Sound>> {
-        let (sql, args) = Self::build_search_sql(params, false, false);
+        if let Some((sql, args)) = self.build_paged_sql(params)? {
+            return self.read_sounds(&sql, &args);
+        }
+        let (sql, args) = self.build_search_sql(params, false, false)?;
         let mut out = self.read_sounds(&sql, &args)?;
-        if out.is_empty() && !params.query.trim().is_empty() {
-            if trigram_query(&params.query).is_some() && self.count_search_mode(params, false)? == 0
-            {
-                let (sql, args) = Self::build_search_sql(params, false, true);
-                out = self.read_sounds(&sql, &args)?;
-            }
+        // An empty page at offset 0 with a prefix query is ambiguous: either
+        // nothing matches, or only a substring does. `EXISTS` answers the first
+        // half and stops at the first hit, where `COUNT(*)` would walk the whole
+        // hit set to learn the same thing.
+        if out.is_empty()
+            && params.offset == 0
+            && !params.query.trim().is_empty()
+            && trigram_query(&params.query).is_some()
+            && !self.has_prefix_hits(params)?
+        {
+            let (sql, args) = self.build_search_sql(params, false, true)?;
+            out = self.read_sounds(&sql, &args)?;
         }
         Ok(out)
+    }
+
+    /// The paged statement when the hit set is wide enough to be worth
+    /// materialising, or `None` when the direct shapes are the right call.
+    ///
+    /// A wide prefix costs the same whether it is counted or paged, because
+    /// SQLite materialises the whole hit set for the `MATCH` either way: `s` on a
+    /// 1M library spends ~1.4 s on the count and another ~1.4 s on the page, and
+    /// the page alone still pays 1.5 s at `LIMIT 1`. Putting the ids in a temp
+    /// table once and reading both from it costs one scan instead of two, and
+    /// the page then becomes a 35 ms walk of `idx_filename` against an integer
+    /// primary key (measured 2.34 s → 1.52 s for `s`, 686 ms → 509 ms for `wav`,
+    /// rows identical).
+    ///
+    /// The hit set is written back to the memo, so a `count_matching` that
+    /// follows the page is free, and a later page reuses the same ids.
+    ///
+    /// The memo holds one filter, so a page that follows a *different* query's
+    /// count has to fill the ids itself. That costs the single scan the hit set
+    /// exists to pay for once; falling back to the direct shape would pay it
+    /// again and leave the next page in the same state.
+    fn build_paged_sql(
+        &self,
+        params: &SearchParams,
+    ) -> Result<Option<(String, Vec<rusqlite::types::Value>)>> {
+        if !self.hits_are_wide_unmeasured(params) {
+            return Ok(None);
+        }
+        if !self.hit_set_matches(params)? {
+            let count = self.materialise_hits(params)?;
+            let total = self.total_rows().unwrap_or(0);
+            if count == 0 || !Self::wide_hits(count, total, params.limit, params.offset) {
+                // Narrow after all, or a shape `materialise_hits` could not read
+                // ids out of. Dropping the ids keeps `hit_set_matches` from
+                // pairing a later count with a set it did not measure.
+                self.conn
+                    .execute_batch("DROP TABLE IF EXISTS temp._search_hits;")?;
+                return Ok(None);
+            }
+            self.remember_count(params, count);
+        }
+        Ok(Some(self.build_hit_set_sql(params)))
+    }
+
+    /// Whether `_search_hits` currently holds exactly this filter's ids.
+    ///
+    /// The count the memo recorded is the expected size; a temp table of that
+    /// size is the ids it left behind. A miss (no table, no memo, a different
+    /// filter) sends the caller back to the direct shapes rather than to a
+    /// possibly stale row set.
+    fn hit_set_matches(&self, params: &SearchParams) -> Result<bool> {
+        let Some(expected) = self.recall_count(params) else {
+            return Ok(false);
+        };
+        // `optional()` turns "no rows" into `None` but still propagates "no such
+        // table", which is the normal state before the first count. `.ok()` is
+        // what makes a missing temp table mean "nothing materialised yet".
+        let populated: Option<i64> = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM temp._search_hits", [], |r| r.get(0))
+            .ok();
+        Ok(populated.map(|n| n as u64) == Some(expected))
+    }
+
+    /// Whether this filter *could* be wide, without having measured it.
+    ///
+    /// The cheap half of [`Self::hits_are_wide`]: it rules out the shapes that
+    /// can never take the temp-table route, so the count only pays for a probe
+    /// when the answer might be yes.
+    ///
+    /// Deliberately not gated on the sort column. The renderer's count request
+    /// carries no sort at all, and width is a property of the filter, not of the
+    /// order the page will read it in. Gating here meant the count never
+    /// materialised, so the page had nothing to read and paid the full scan
+    /// again — the exact cost the hit set exists to remove.
+    fn hits_are_wide_unmeasured(&self, params: &SearchParams) -> bool {
+        self.filename_index && fts_query(&params.query).is_some()
+    }
+
+    /// The number of hits `Walk` would have to reach to fill this page.
+    fn walk_reach(params: &SearchParams) -> u64 {
+        let limit = if params.limit == 0 { 50 } else { params.limit } as f64;
+        ((params.offset as f64 + limit) / WALK_MIN_HIT_RATE).ceil() as u64 + 1
+    }
+
+    /// Whether a hit set this wide is worth one shared scan instead of two.
+    fn wide_hits(count: u64, total: u64, limit: u32, offset: u32) -> bool {
+        if total == 0 || count == 0 {
+            return false;
+        }
+        let rate = count as f64 / total as f64;
+        if rate < WALK_MIN_HIT_RATE {
+            return false;
+        }
+        let limit = if limit == 0 { 50 } else { limit };
+        (offset as f64 + limit as f64) / rate <= WALK_MAX_SCAN_ROWS
+    }
+
+    /// Whether this filter's hit set is wide enough for the temp-table route.
+    fn hits_are_wide(&self, params: &SearchParams) -> bool {
+        if !self.hits_are_wide_unmeasured(params) {
+            return false;
+        }
+        let Some(total) = self.total_rows() else {
+            return false;
+        };
+        match self.recall_count(params) {
+            Some(count) => Self::wide_hits(count, total, params.limit, params.offset),
+            None => false,
+        }
+    }
+
+    /// Fill `_search_hits` with this filter's ids and return how many there are.
+    ///
+    /// `WITHOUT ROWID` with the id as primary key: the page's `IN` lookup is then
+    /// an index probe per candidate rather than a table scan, and counting the
+    /// set afterwards is a scan of that same key.
+    ///
+    /// The ids come from the count shape's own predicate with the projection
+    /// swapped, so a filter can never be forgotten here: `sounds_fts.rowid` *is*
+    /// `sounds.id` when nothing filters, and a filtered query intersects through
+    /// `sounds` exactly as its count does.
+    fn materialise_hits(&self, params: &SearchParams) -> Result<u64> {
+        let (sql, args) = self.build_search_sql(params, true, false)?;
+        // Both count forms start with `SELECT COUNT(*) FROM ` and name the rows
+        // to keep, so swapping the projection is the only difference: the
+        // unfiltered form reads the FTS table (where `rowid` is the id), the
+        // filtered form reads `sounds s` (where `s.id` is).
+        let Some(body) = sql.strip_prefix("SELECT COUNT(*) FROM ") else {
+            return Ok(0);
+        };
+        let body = body.split_once(" ORDER BY ").map_or(body, |(head, _)| head);
+        let ids_sql = if body.starts_with("sounds_fts") {
+            format!("SELECT rowid FROM {body}")
+        } else if body.starts_with("sounds s") {
+            format!("SELECT s.id FROM {body}")
+        } else {
+            // A shape this function does not know how to read ids out of. The
+            // caller falls back to the direct page rather than materialising a
+            // set it cannot describe.
+            return Ok(0);
+        };
+        self.conn.execute_batch(
+            "DROP TABLE IF EXISTS temp._search_hits;
+             CREATE TEMP TABLE _search_hits (id INTEGER PRIMARY KEY) WITHOUT ROWID;",
+        )?;
+        self.conn.execute(
+            &format!("INSERT INTO temp._search_hits (id) {ids_sql}"),
+            params_from_iter(args.iter()),
+        )?;
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM temp._search_hits", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64)
+    }
+
+    /// The page read from `_search_hits`.
+    fn build_hit_set_sql(
+        &self,
+        params: &SearchParams,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let order = Self::search_order(params);
+        let limit = if params.limit == 0 { 50 } else { params.limit };
+        (
+            format!(
+                "SELECT {SOUND_COLUMNS} FROM sounds s INDEXED BY idx_filename \
+                 WHERE s.id IN (SELECT id FROM temp._search_hits){order} LIMIT {limit} OFFSET {}",
+                params.offset
+            ),
+            Vec::new(),
+        )
+    }
+
+    /// Whether the prefix mode matches anything for this filter.
+    ///
+    /// Built from the count shape with the projection swapped, so a new filter
+    /// cannot make this and the count disagree about what "a hit" means.
+    fn has_prefix_hits(&self, params: &SearchParams) -> Result<bool> {
+        let (sql, args) = self.build_search_sql(params, true, false)?;
+        let Some(rest) = sql.strip_prefix("SELECT COUNT(*) FROM ") else {
+            return Ok(false);
+        };
+        // The FTS branch is the one this probe exists for; the no-query branch
+        // cannot reach here (it needs a non-empty trigram query).
+        let probe = format!("SELECT EXISTS(SELECT 1 FROM {rest})");
+        let exists: i64 =
+            self.conn
+                .query_row(&probe, params_from_iter(args.iter()), |r| r.get(0))?;
+        Ok(exists != 0)
     }
 
     pub fn set_favorite_matching(
@@ -2143,38 +2440,185 @@ impl IndexDb {
         Ok(out)
     }
 
+    /// The count, materialising the hit set on the way when the filter is wide
+    /// enough for that to pay.
+    ///
+    /// A wide prefix costs the count and the page the same full FTS scan, because
+    /// SQLite materialises the whole hit set for `MATCH` either way: `s` on a 1M
+    /// library spends ~1.4 s on the count and another ~1.4 s on the page, and the
+    /// page alone still pays 1.5 s at `LIMIT 1`. So when the filter is wide, the
+    /// ids go into a temp table **instead of** the count — `COUNT(*)` over that
+    /// primary key is 0.1 ms — and the page becomes a 35 ms walk of
+    /// `idx_filename` against it. Measured 2.34 s → 1.52 s for `s`, 686 ms →
+    /// 509 ms for `wav`, rows identical.
+    ///
+    /// Narrow filters keep the plain count: the temp table would be pure
+    /// overhead, and they were never the problem.
     pub fn count_matching(&self, params: &SearchParams) -> Result<u64> {
-        let count = self.count_search_mode(params, false)?;
-        if count == 0 && !params.query.trim().is_empty() && trigram_query(&params.query).is_some() {
-            return self.count_search_mode(params, true);
+        if let Some(count) = self.recall_count(params) {
+            return Ok(count);
+        }
+        // A page already materialised this filter's ids; counting them is a
+        // 0.1 ms scan of the temp primary key.
+        if let Some(count) = self.count_from_hit_set(params)? {
+            return Ok(count);
+        }
+        let count = if self.hits_are_wide_unmeasured(params) {
+            // The filter may still be narrow, and then materialising would cost
+            // more than the count it replaces. Probe first: a wide prefix fills
+            // the probe, a narrow one comes back short and takes the plain path.
+            let want = Self::walk_reach(params);
+            let probed = self.count_for_shape(params, want)?;
+            let total = self.total_rows().unwrap_or(0);
+            if Self::wide_hits(probed, total, params.limit, params.offset) {
+                self.materialise_hits(params)?
+            } else {
+                self.count_search_mode(params, false)?
+            }
+        } else {
+            self.count_search_mode(params, false)?
+        };
+        // A prefix miss can still be a substring hit, and the memo has to hold
+        // what the caller is actually told: a memoised prefix zero would
+        // short-circuit this fallback on the next call and report a search with
+        // hits as empty.
+        let count = if count == 0
+            && !params.query.trim().is_empty()
+            && trigram_query(&params.query).is_some()
+        {
+            self.count_search_mode(params, true)?
+        } else {
+            count
+        };
+        self.remember_count(params, count);
+        Ok(count)
+    }
+
+    /// The count of an already-materialised hit set, if `_search_hits` holds
+    /// exactly this filter's ids.
+    fn count_from_hit_set(&self, params: &SearchParams) -> Result<Option<u64>> {
+        if !self.hits_are_wide(params) || !self.hit_set_matches(params)? {
+            return Ok(None);
+        }
+        Ok(self.recall_count(params))
+    }
+
+    /// The hit count a page needs before it can pick a shape.
+    ///
+    /// Prefers the memo the renderer's `count_matching` call just filled, and
+    /// otherwise measures only enough of the hit set to decide: a prefix that
+    /// yields more than `WALK_MIN_HIT_RATE` of the table within `limit + offset`
+    /// rows of the scan is wide enough for the walk, and counting the rest of it
+    /// would cost exactly what the walk is meant to save.
+    fn count_for_shape(&self, params: &SearchParams, want: u64) -> Result<u64> {
+        if let Some(count) = self.recall_count(params) {
+            return Ok(count);
+        }
+        let (sql, args) = self.build_search_sql(params, true, false)?;
+        let Some(full) = sql.strip_prefix("SELECT COUNT(*) FROM ") else {
+            return Ok(0);
+        };
+        let probe = format!("SELECT COUNT(*) FROM (SELECT 1 FROM {full} LIMIT {want})");
+        let mut stmt = self.conn.prepare_cached(&probe)?;
+        let count = stmt
+            .query_row(params_from_iter(args.iter()), |r| r.get::<_, i64>(0))? as u64;
+        // Only a capped result is reused: it is exactly the answer the decision
+        // needed, and it is not the real total, so storing it would make a later
+        // `count_matching` return a truncated number.
+        if count < want {
+            self.remember_count(params, count);
         }
         Ok(count)
     }
 
     fn count_search_mode(&self, params: &SearchParams, substring: bool) -> Result<u64> {
-        let (sql, args) = Self::build_search_sql(params, true, substring);
+        let (sql, args) = self.build_search_sql(params, true, substring)?;
         Ok(self
             .conn
             .query_row(&sql, params_from_iter(args.iter()), |r| r.get::<_, i64>(0))?
             as u64)
     }
 
+    /// Keep the count the renderer just asked for, so the page query that
+    /// follows can pick its shape without scanning the filter a second time.
+    ///
+    /// Stamped with `index_version`: any write bumps it, and a stale stamp is
+    /// simply ignored rather than needing every writer to remember to clear the
+    /// memo. A miss costs one extra count, which is the behaviour before this
+    /// existed.
+    fn remember_count(&self, params: &SearchParams, count: u64) {
+        let Ok(version) = self.index_version() else { return };
+        if let Ok(mut slot) = self.count_memo.lock() {
+            *slot = Some(CountMemo {
+                key: params.filter_key(),
+                index_version: version,
+                count,
+            });
+        }
+    }
+
+    /// The memoised count for this filter, if the index has not moved since.
+    fn recall_count(&self, params: &SearchParams) -> Option<u64> {
+        let slot = self.count_memo.lock().ok()?;
+        let memo = slot.as_ref()?;
+        let version = self.index_version().ok()?;
+        (memo.index_version == version && memo.key == params.filter_key()).then_some(memo.count)
+    }
+
     /// `(sql, bound parameters)` for both the search and the count, so the two
     /// can never drift apart.
     fn build_search_sql(
+        &self,
         params: &SearchParams,
         counting: bool,
         substring: bool,
-    ) -> (String, Vec<rusqlite::types::Value>) {
+    ) -> Result<(String, Vec<rusqlite::types::Value>)> {
+        // One decision, one probe. `page_shape` may run a capped count, and
+        // asking it twice would pay for that twice.
+        let shape = if counting {
+            PageShape::Sort
+        } else {
+            self.page_shape(params)
+        };
         if !counting && params.sort_by.is_some() {
-            // Compute the shared-description count only for the final page. It
-            // is a correlated subquery and would otherwise run on rows skipped
-            // by a temporary sort (for example after a selective FTS filter).
-            let (page, args) = Self::build_search_sql_for(params, "s.id", false, substring, &[], None);
-            let order = Self::search_order(params);
+            // The `WITH page` wrapper exists to keep the shared-description
+            // count off rows the sort discarded. It is only worth that when the
+            // shape actually sorts: the walk stops at the page and touches no
+            // row past it, and there the wrapper's temp tables cost ~200 ms on a
+            // 500-row page (measured: `kick` 26 ms without it, 251 ms with).
+            if shape == PageShape::Walk {
+                return Ok(Self::build_search_sql_shaped(
+                    params,
+                    SOUND_COLUMNS,
+                    false,
+                    substring,
+                    &[],
+                    None,
+                    PageShape::Walk,
+                ));
+            }            let (page, args) = Self::build_search_sql_shaped(
+                params,
+                "s.id",
+                false,
+                substring,
+                &[],
+                None,
+                PageShape::Sort,
+            );
+            let order = match params.sort_by {
+                Some(sort) => {
+                    let dir = match params.sort_dir.unwrap_or(SortDir::Asc) {
+                        SortDir::Asc => "ASC",
+                        SortDir::Desc => "DESC",
+                    };
+                    format!(" ORDER BY {}{}", sort.sql(), Self::order_tail(sort, dir))
+                }
+                None => String::new(),
+            };
             let columns = SOUND_COLUMNS.replace(DESCRIPTION_COUNT_SQL, "counts.n");
-            return (format!(
-                "WITH page AS MATERIALIZED ({page}),
+            return Ok((
+                format!(
+                    "WITH page AS MATERIALIZED ({page}),
                  descriptions AS (SELECT DISTINCT s.description FROM page JOIN sounds s USING (id)
                                   WHERE s.description IS NOT NULL),
                  counts AS MATERIALIZED (
@@ -2183,9 +2627,19 @@ impl IndexDb {
                  )
                  SELECT {columns} FROM page JOIN sounds s ON s.id = page.id
                  LEFT JOIN counts ON counts.description = s.description{order}"
-            ), args);
+                ),
+                args,
+            ));
         }
-        Self::build_search_sql_for(params, SOUND_COLUMNS, counting, substring, &[], None)
+        Ok(Self::build_search_sql_shaped(
+            params,
+            SOUND_COLUMNS,
+            counting,
+            substring,
+            &[],
+            None,
+            shape,
+        ))
     }
 
     fn search_order(params: &SearchParams) -> String {
@@ -2194,16 +2648,31 @@ impl IndexDb {
             SortDir::Asc => "ASC",
             SortDir::Desc => "DESC",
         };
+        format!(" ORDER BY {}{}", sort.sql(), Self::order_tail(sort, dir))
+    }
+
+    /// The direction and tiebreakers for one sort column.
+    ///
+    /// Kept apart from `search_order` because the `WITH page` wrapper applies
+    /// the same tail to its outer `SELECT`, and both have to agree exactly.
+    fn order_tail(sort: SortColumn, dir: &str) -> String {
         // NULLs sort last in both directions. A leading IS NULL expression
         // instead would prevent SQLite from using the sort indexes.
         let tie = if matches!(sort, SortColumn::Filename) {
-            ""
+            // `s.id` breaks filename ties explicitly. Without it SQLite returns
+            // tied rows in whatever order the plan happens to produce, and the
+            // walk shape and the sort shape walk the table differently — on a
+            // library with 125k duplicate-filename groups, `s` at offset 0 came
+            // back with a different 500-row set from each shape. Pinning the
+            // tie makes the two shapes interchangeable, which is the whole
+            // premise of choosing between them.
+            ", s.id ASC"
         } else if sort.uses_metadata_sort_index() {
             ", s.filename COLLATE NOCASE ASC, s.id ASC"
         } else {
             ", s.filename COLLATE NOCASE ASC"
         };
-        format!(" ORDER BY {} {dir} NULLS LAST{tie}", sort.sql())
+        format!(" {dir} NULLS LAST{tie}")
     }
 
     fn build_search_sql_for(
@@ -2214,10 +2683,35 @@ impl IndexDb {
         excluded: &[String],
         extra: Option<(&str, &[rusqlite::types::Value])>,
     ) -> (String, Vec<rusqlite::types::Value>) {
-        use rusqlite::types::Value;
+        Self::build_search_sql_shaped(
+            params,
+            projection,
+            counting,
+            substring,
+            excluded,
+            extra,
+            PageShape::Sort,
+        )
+    }
 
-        let mut clauses: Vec<String> = Vec::new();
-        let mut args: Vec<Value> = Vec::new();
+    /// The builder with the page shape passed in.
+    ///
+    /// The `edit` path pins `Sort` on purpose: its subquery is the target of an
+    /// `UPDATE ... WHERE id IN (...)`, which wants the hit ids up front, not a
+    /// walk that stops early — a `LIMIT` inside an edit would silently edit only
+    /// the first page. Only `search` ever asks for `Walk`, and only after a
+    /// count has told it the hit set is wide.
+    #[allow(clippy::too_many_arguments)]
+    fn build_search_sql_shaped(
+        params: &SearchParams,
+        projection: &str,
+        counting: bool,
+        substring: bool,
+        excluded: &[String],
+        extra: Option<(&str, &[rusqlite::types::Value])>,
+        shape: PageShape,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        use rusqlite::types::Value;
 
         let match_expr = if substring {
             trigram_query(&params.query)
@@ -2229,36 +2723,18 @@ impl IndexDb {
         } else {
             "sounds_fts"
         };
-        let from = if match_expr.is_some() {
-            format!("{fts_table} f JOIN sounds s ON s.id = f.rowid")
-        } else {
-            "sounds s".to_string()
-        };
-        let mut sql = if counting {
-            if match_expr.is_some() {
-                format!("SELECT COUNT(*) FROM {from} WHERE {fts_table} MATCH ?")
-            } else {
-                format!("SELECT COUNT(*) FROM {from}")
-            }
-        } else if match_expr.is_some() {
-            format!("SELECT {projection} FROM {from} WHERE {fts_table} MATCH ?")
-        } else {
-            format!("SELECT {projection} FROM {from}")
-        };
 
-        if let Some(expr) = &match_expr {
-            args.push(Value::Text(expr.clone()));
-        } else {
-            clauses.push("1=1".to_string());
-        }
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+        let mut filters: Vec<Value> = Vec::new();
 
         if let Some(max) = params.max_duration {
             clauses.push("s.duration IS NOT NULL AND s.duration < ?".to_string());
-            args.push(Value::Real(max));
+            filters.push(Value::Real(max));
         }
         if let Some(ch) = params.channels {
             clauses.push("s.channels = ?".to_string());
-            args.push(Value::Integer(ch as i64));
+            filters.push(Value::Integer(ch as i64));
         }
         // A multi-category filter is `IN (?, ?, ?)`. The placeholders are
         // generated from the list length, never from the strings themselves; the
@@ -2269,7 +2745,7 @@ impl IndexDb {
                 .join(", ");
             clauses.push(format!("s.category IN ({holes})"));
             for cat in &params.categories {
-                args.push(Value::Text(cat.clone()));
+                filters.push(Value::Text(cat.clone()));
             }
         }
         if !params.subcategories.is_empty() {
@@ -2278,7 +2754,7 @@ impl IndexDb {
                 .join(", ");
             clauses.push(format!("s.subcategory IN ({holes})"));
             for sub in &params.subcategories {
-                args.push(Value::Text(sub.clone()));
+                filters.push(Value::Text(sub.clone()));
             }
         }
         if !params.ucs_categories.is_empty() {
@@ -2287,7 +2763,7 @@ impl IndexDb {
                 .join(", ");
             clauses.push(format!("s.ucs_category IN ({holes})"));
             for category in &params.ucs_categories {
-                args.push(Value::Text(category.clone()));
+                filters.push(Value::Text(category.clone()));
             }
         }
         if !params.ucs_subcategories.is_empty() {
@@ -2296,7 +2772,7 @@ impl IndexDb {
                 .join(", ");
             clauses.push(format!("s.ucs_subcategory IN ({holes})"));
             for subcategory in &params.ucs_subcategories {
-                args.push(Value::Text(subcategory.clone()));
+                filters.push(Value::Text(subcategory.clone()));
             }
         }
         if !params.ucs_cat_ids.is_empty() {
@@ -2305,31 +2781,31 @@ impl IndexDb {
                 .join(", ");
             clauses.push(format!("s.ucs_cat_id IN ({holes})"));
             for cat_id in &params.ucs_cat_ids {
-                args.push(Value::Text(cat_id.clone()));
+                filters.push(Value::Text(cat_id.clone()));
             }
         }
         if let Some(folder) = &params.folder {
             if !folder.is_empty() {
                 let (lo, hi) = folder_range(folder);
                 clauses.push("s.path >= ? AND s.path < ?".to_string());
-                args.push(Value::Text(lo));
-                args.push(Value::Text(hi));
+                filters.push(Value::Text(lo));
+                filters.push(Value::Text(hi));
             }
         }
         if let Some(min) = params.min_confidence {
             clauses.push("s.confidence >= ?".to_string());
-            args.push(Value::Real(min));
+            filters.push(Value::Real(min));
         }
         if params.favorite_only {
             clauses.push("s.favorite = 1".to_string());
         }
         if let Some(hash) = &params.cover_hash {
             clauses.push("s.cover_hash = ?".to_string());
-            args.push(Value::Text(hash.clone()));
+            filters.push(Value::Text(hash.clone()));
         }
         if let Some(rate) = params.sample_rate {
             clauses.push("s.sample_rate = ?".to_string());
-            args.push(Value::Integer(rate as i64));
+            filters.push(Value::Integer(rate as i64));
         }
         if let Some(bpm) = params.bpm {
             // Equality against the stored f64. The values come from a row the
@@ -2337,19 +2813,87 @@ impl IndexDb {
             // tune: a filter that matched a value it did not come from would be
             // a different filter.
             clauses.push("s.bpm = ?".to_string());
-            args.push(Value::Real(bpm));
+            filters.push(Value::Real(bpm));
         }
         if !excluded.is_empty() {
             let holes = std::iter::repeat_n("?", excluded.len())
                 .collect::<Vec<_>>()
                 .join(", ");
             clauses.push(format!("s.path NOT IN ({holes})"));
-            args.extend(excluded.iter().cloned().map(Value::Text));
+            filters.extend(excluded.iter().cloned().map(Value::Text));
         }
         if let Some((clause, extra_args)) = extra {
             clauses.push(format!("({clause})"));
-            args.extend_from_slice(extra_args);
+            filters.extend_from_slice(extra_args);
         }
+
+        let has_filters = !clauses.is_empty();
+
+        // The count needs no `sounds` columns, and joining it in anyway is what
+        // made a broad prefix cost seconds. `sounds_fts` is external-content, so
+        // its `rowid` *is* `sounds.id`; the join only ever proved that, at one
+        // row visit per hit. Measured on a 1,006,569-row library: `wav` counted
+        // in 39.2 s with the join and 142 ms without, `s` in 43.7 s against
+        // 1.09 s.
+        //
+        // With filters the count still has to read `sounds` columns, so the
+        // shape becomes `sounds WHERE id IN (<fts>)` — the membership test lets
+        // SQLite pick whichever index the filters can use instead of visiting
+        // every hit through the join.
+        if counting {
+            let (sql, mut count_args) = match (&match_expr, has_filters) {
+                (Some(_), false) => (
+                    format!("SELECT COUNT(*) FROM {fts_table} WHERE {fts_table} MATCH ?"),
+                    vec![Value::Text(match_expr.clone().unwrap())],
+                ),
+                (Some(_), true) => (
+                    format!(
+                        "SELECT COUNT(*) FROM sounds s WHERE s.id IN \
+                         (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?) AND {}",
+                        clauses.join(" AND ")
+                    ),
+                    vec![Value::Text(match_expr.clone().unwrap())],
+                ),
+                (None, true) => (
+                    format!("SELECT COUNT(*) FROM sounds s WHERE {}", clauses.join(" AND ")),
+                    Vec::new(),
+                ),
+                // No query and no filter: every row. Keeping the same `sounds s`
+                // prefix as the filtered form is what lets `count_for_shape`
+                // wrap this in a subquery.
+                (None, false) => (
+                    "SELECT COUNT(*) FROM sounds s WHERE 1=1".to_string(),
+                    Vec::new(),
+                ),
+            };
+            count_args.extend(filters);
+            return (sql, count_args);
+        }
+
+        let shape = if counting { PageShape::Sort } else { shape };
+        let mut sql = match (shape, &match_expr) {
+            // Walk `idx_filename` in sort order and test each row for membership.
+            // `INDEXED BY` is not a hint: without it SQLite picks rowid lookup
+            // plus a temp sort for both this and the join form, and neither got
+            // under 3.9 s for `s`. With it the plan is a covering-index scan and
+            // a bloom filter, and the page stops as soon as it is full.
+            (PageShape::Walk, Some(_)) => format!(
+                "SELECT {projection} FROM sounds s INDEXED BY idx_filename \
+                 WHERE s.id IN (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?)"
+            ),
+            (PageShape::Sort, Some(_)) => format!(
+                "SELECT {projection} FROM {fts_table} f JOIN sounds s ON s.id = f.rowid \
+                 WHERE {fts_table} MATCH ?"
+            ),
+            (_, None) => format!("SELECT {projection} FROM sounds s"),
+        };
+
+        if let Some(expr) = &match_expr {
+            args.push(Value::Text(expr.clone()));
+        } else {
+            clauses.push("1=1".to_string());
+        }
+        args.extend(filters);
 
         if !clauses.is_empty() {
             sql.push_str(if match_expr.is_some() {
@@ -2360,16 +2904,73 @@ impl IndexDb {
             sql.push_str(&clauses.join(" AND "));
         }
 
-        if !counting {
-            sql.push_str(&Self::search_order(params));
-            sql.push_str(" LIMIT ? OFFSET ?");
-            args.push(Value::Integer(
-                if params.limit == 0 { 50 } else { params.limit } as i64,
-            ));
-            args.push(Value::Integer(params.offset as i64));
-        }
+        sql.push_str(&Self::search_order(params));
+        sql.push_str(" LIMIT ? OFFSET ?");
+        args.push(Value::Integer(
+            if params.limit == 0 { 50 } else { params.limit } as i64,
+        ));
+        args.push(Value::Integer(params.offset as i64));
 
         (sql, args)
+    }
+
+    /// Pick the paged query's shape from how much of the library the filter
+    /// matches, using the count the renderer just asked for when it is still
+    /// valid.
+    ///
+    /// Only the filename sort can walk the index: `idx_filename` is the only
+    /// index whose order matches an `ORDER BY`, and it is also the only one
+    /// `begin_bulk` leaves in place. For any other sort the walk would need a
+    /// temp sort on top, which measured worse than the current shape in every
+    /// case (`bpm` 55 s, `category` 11 s), so those keep `Sort`.
+    fn page_shape(&self, params: &SearchParams) -> PageShape {
+        if !self.filename_index {
+            return PageShape::Sort;
+        }
+        if !matches!(params.sort_by, Some(SortColumn::Filename)) {
+            return PageShape::Sort;
+        }
+        let Some(total) = self.total_rows() else {
+            return PageShape::Sort;
+        };
+        // The reach is what the walk actually pays, so the probe only has to
+        // establish that the hit set reaches it: past that point the walk is
+        // already committed and the count is not worth finishing.
+        let limit = if params.limit == 0 { 50 } else { params.limit } as f64;
+        let want = ((params.offset as f64 + limit) / WALK_MIN_HIT_RATE).ceil() as u64 + 1;
+        let Ok(count) = self.count_for_shape(params, want) else {
+            return PageShape::Sort;
+        };
+        Self::choose_shape(count, total, params.limit, params.offset)
+    }
+
+    /// The shape decision as a pure function, so it can be asserted without a
+    /// database and without timing.
+    fn choose_shape(count: u64, total: u64, limit: u32, offset: u32) -> PageShape {
+        if total == 0 || count == 0 {
+            return PageShape::Sort;
+        }
+        let rate = count as f64 / total as f64;
+        if rate < WALK_MIN_HIT_RATE {
+            return PageShape::Sort;
+        }
+        let limit = if limit == 0 { 50 } else { limit };
+        let reach = (offset as f64 + limit as f64) / rate;
+        if reach > WALK_MAX_SCAN_ROWS {
+            PageShape::Sort
+        } else {
+            PageShape::Walk
+        }
+    }
+
+    /// Row count of the whole table. `COUNT(*)` on a `sounds` table with no
+    /// `WHERE` reads the smallest index, which on this schema is 0.3 ms even at
+    /// a million rows.
+    fn total_rows(&self) -> Option<u64> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM sounds", [], |r| r.get::<_, i64>(0))
+            .ok()
+            .map(|n| n as u64)
     }
 
     pub fn facets(&self) -> Result<Vec<CategoryFacet>> {
@@ -2633,6 +3234,20 @@ mod tests {
 
     fn db() -> IndexDb {
         IndexDb::open_in_memory("C:/lib").unwrap()
+    }
+
+    /// The `EXPLAIN QUERY PLAN` detail lines for a built statement.
+    ///
+    /// `query_map` over `EXPLAIN` needs the same bound parameters as the
+    /// statement itself, or SQLite rejects the placeholder count.
+    fn plan_of(db: &IndexDb, sql: &str, args: &[rusqlite::types::Value]) -> Vec<String> {
+        db.connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params_from_iter(args.iter()), |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
     }
 
     #[test]
@@ -3303,6 +3918,409 @@ mod tests {
         assert_eq!(hits[0].description.as_deref(), Some("Metal, Impact, Hit"));
         assert_eq!(hits[0].description_count, Some(1));
         assert_eq!(hits[0].ucs_cat_id.as_deref(), Some("GORESrce"));
+    }
+
+    #[test]
+    fn the_shape_decision_follows_the_measured_cross_over() {
+        // 1,006,569 rows, limit 500; the measurement table is in `docs/index.md`
+        // under "搜索的分页形状".
+        const TOTAL: u64 = 1_006_569;
+        let shape = |hits: u64, offset: u32| {
+            IndexDb::choose_shape(hits, TOTAL, 500, offset)
+        };
+
+        // Wide prefixes walk: `s` is 96%, `wav` 97%, `01` 28%.
+        assert_eq!(shape(964_242, 0), PageShape::Walk);
+        assert_eq!(shape(975_119, 0), PageShape::Walk);
+        assert_eq!(shape(280_753, 0), PageShape::Walk);
+        // 2.4% (`kick`) still walks: 24 ms against 36 ms for the sort.
+        assert_eq!(shape(23_930, 0), PageShape::Walk);
+
+        // Narrow filters sort. `kick` + `category=Foley` is 274 hits (0.03%)
+        // and the walk costs 391 ms against 20 ms — it has to scan the whole
+        // filename index to find a page.
+        assert_eq!(shape(274, 0), PageShape::Sort);
+        assert_eq!(shape(25, 0), PageShape::Sort);
+        assert_eq!(shape(2, 0), PageShape::Sort);
+        // The measured cross-over is 0.2%-0.25%; 0.25% is the safe side.
+        assert_eq!(shape(2_517, 0), PageShape::Walk, "just above the rate floor");
+        assert_eq!(shape(2_516, 0), PageShape::Sort, "at the rate floor");
+
+        // Deep offsets sort even at a wide hit rate: `kick` at 20,000 needs
+        // 862k rows of walk (299 ms) against 72 ms for the sort.
+        assert_eq!(shape(23_930, 20_000), PageShape::Sort);
+        // `s` at the same offset still walks, because 20k rows is a small
+        // fraction of a 96% hit set.
+        assert_eq!(shape(964_242, 20_000), PageShape::Walk);
+
+        // Degenerate inputs never pick the walk.
+        assert_eq!(shape(0, 0), PageShape::Sort);
+        assert_eq!(IndexDb::choose_shape(1, 0, 500, 0), PageShape::Sort);
+    }
+
+    #[test]
+    fn count_and_page_agree_with_and_without_filters() {
+        // The count branch no longer joins `sounds` when nothing filters on it,
+        // and uses `IN (subquery)` when something does. Both must produce the
+        // same number as the page query's row set.
+        let mut db = db();
+        let mut rows = Vec::new();
+        for index in 0..60 {
+            let mut value = row(&format!("C:/lib/Kick_{index:03}.wav"), "Drums");
+            if index % 3 == 0 {
+                value.category = "Foley".into();
+            }
+            value.channels = Some(if index % 2 == 0 { 2 } else { 1 });
+            rows.push(value);
+        }
+        db.upsert_batch(&rows).unwrap();
+
+        let cases = [
+            SearchParams::new("kick"),
+            {
+                let mut p = SearchParams::new("kick");
+                p.categories = vec!["Foley".into()];
+                p
+            },
+            {
+                let mut p = SearchParams::new("kick");
+                p.channels = Some(2);
+                p
+            },
+            {
+                let mut p = SearchParams::new("kick");
+                p.favorite_only = true;
+                p
+            },
+            SearchParams::new(""),
+            {
+                let mut p = SearchParams::new("");
+                p.categories = vec!["Drums".into()];
+                p
+            },
+        ];
+        for params in cases {
+            let mut unpaged = params.clone();
+            unpaged.limit = u32::MAX;
+            unpaged.offset = 0;
+            let all = db.search(&unpaged).unwrap().len() as u64;
+            assert_eq!(
+                db.count_matching(&params).unwrap(),
+                all,
+                "count and rows disagree for {params:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_page_shapes_return_the_same_rows_in_the_same_order() {
+        // The shape choice is only sound if it is invisible. Duplicate filenames
+        // are the case that breaks it: without an explicit `s.id` tiebreak the
+        // sort shape and the walk shape return tied rows in different orders,
+        // and on a real library with 125k duplicate-filename groups that made
+        // the first page a different 500-row set.
+        let mut db = db();
+        let mut rows = Vec::new();
+        for index in 0..40 {
+            // Four groups of ten identical filenames, spread over categories so
+            // a filter can narrow the hit set.
+            let mut value = row(&format!("C:/lib/shared_{}.wav", index % 4), "Drums");
+            value.path = format!("C:/lib/take{index}/shared_{}.wav", index % 4);
+            if index % 2 == 0 {
+                value.category = "Foley".into();
+            }
+            rows.push(value);
+        }
+        db.upsert_batch(&rows).unwrap();
+
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            for query in ["shared", "kick"] {
+                for offset in [0u32, 5, 15] {
+                    let mut params = SearchParams::new(query);
+                    params.sort_by = Some(SortColumn::Filename);
+                    params.sort_dir = Some(dir);
+                    params.limit = 5;
+                    params.offset = offset;
+
+                    let (sort_sql, sort_args) = IndexDb::build_search_sql_shaped(
+                        &params,
+                        SOUND_COLUMNS,
+                        false,
+                        false,
+                        &[],
+                        None,
+                        PageShape::Sort,
+                    );
+                    let (walk_sql, walk_args) = IndexDb::build_search_sql_shaped(
+                        &params,
+                        SOUND_COLUMNS,
+                        false,
+                        false,
+                        &[],
+                        None,
+                        PageShape::Walk,
+                    );
+                    let sort_rows = db.read_sounds(&sort_sql, &sort_args).unwrap();
+                    let walk_rows = db.read_sounds(&walk_sql, &walk_args).unwrap();
+                    assert_eq!(
+                        sort_rows, walk_rows,
+                        "shapes disagree for {query:?} {dir:?} offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_walk_shape_does_not_sort_through_a_temp_btree() {
+        // The whole point of `INDEXED BY idx_filename` is that the page arrives
+        // in index order. If a plan change ever adds a temp B-tree for the
+        // leading term, the walk silently becomes the shape it was meant to
+        // replace.
+        let db = db();
+        let mut params = SearchParams::new("kick");
+        params.sort_by = Some(SortColumn::Filename);
+        params.sort_dir = Some(SortDir::Asc);
+        params.limit = 500;
+        let (sql, args) = IndexDb::build_search_sql_shaped(
+            &params,
+            SOUND_COLUMNS,
+            false,
+            false,
+            &[],
+            None,
+            PageShape::Walk,
+        );
+        let plan = plan_of(&db, &sql, &args);
+        assert!(
+            plan.iter().any(|detail| detail.contains("idx_filename")),
+            "the walk must be forced through idx_filename: {plan:?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|detail| detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "the walk must not sort a materialised hit set: {plan:?}"
+        );
+
+        // Descending is the documented exception: `idx_filename` is ascending,
+        // so the `s.id` tiebreak (which is always ascending, to match the sort
+        // shape) needs a temp B-tree over the page. The page is already bounded
+        // by `LIMIT`, so this sorts 500 rows, not the hit set — measured 374 ms
+        // for `kick` against 25 ms ascending, and still far below the sort
+        // shape's 2788 ms.
+        let mut descending = params.clone();
+        descending.sort_dir = Some(SortDir::Desc);
+        let (sql, args) = IndexDb::build_search_sql_shaped(
+            &descending,
+            SOUND_COLUMNS,
+            false,
+            false,
+            &[],
+            None,
+            PageShape::Walk,
+        );
+        let plan = plan_of(&db, &sql, &args);
+        assert!(
+            !plan.iter().any(|detail| detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "descending walk still arrives in index order for its leading term: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn the_count_never_joins_sounds_when_nothing_filters_on_it() {
+        // `sounds_fts.rowid` is `sounds.id`, so the join only ever proved that
+        // one row exists per hit. It cost 39 s of a 39.3 s `wav` count on a 1M
+        // library.
+        let db = db();
+        let (sql, _) = db.build_search_sql(&SearchParams::new("kick"), true, false).unwrap();
+        assert!(
+            !sql.contains("JOIN"),
+            "the unfiltered count must not join sounds: {sql}"
+        );
+
+        let mut filtered = SearchParams::new("kick");
+        filtered.categories = vec!["Drums".into()];
+        let (sql, _) = db.build_search_sql(&filtered, true, false).unwrap();
+        assert!(
+            !sql.contains("JOIN"),
+            "the filtered count must use IN (subquery), not a join: {sql}"
+        );
+        assert!(
+            sql.contains("s.id IN (SELECT rowid FROM sounds_fts"),
+            "the filtered count must keep the membership test: {sql}"
+        );
+    }
+
+    #[test]
+    fn a_stale_count_memo_is_ignored_after_a_write() {
+        // The memo is what lets the page skip its own count, so a memo that
+        // outlived the rows it described would serve a page for a filter that no
+        // longer matches what the status bar says.
+        let mut db = db();
+        db.upsert_batch(&[row("C:/lib/Kick_01.wav", "Drums")]).unwrap();
+        let params = SearchParams::new("kick");
+        assert_eq!(db.count_matching(&params).unwrap(), 1);
+
+        db.upsert_batch(&[row("C:/lib/Kick_02.wav", "Drums")]).unwrap();
+        assert_eq!(
+            db.count_matching(&params).unwrap(),
+            2,
+            "a write must invalidate the memo"
+        );
+    }
+
+    #[test]
+    fn a_count_memo_is_keyed_on_the_filter_and_not_on_the_page() {
+        let mut first = SearchParams::new("kick");
+        first.limit = 500;
+        first.sort_by = Some(SortColumn::Filename);
+        let mut second = first.clone();
+        second.offset = 500;
+        second.limit = 200;
+        second.sort_dir = Some(SortDir::Desc);
+        assert_eq!(
+            first.filter_key(),
+            second.filter_key(),
+            "paging and sort must not split the memo"
+        );
+
+        let mut different = first.clone();
+        different.categories = vec!["Foley".into()];
+        assert_ne!(
+            first.filter_key(),
+            different.filter_key(),
+            "a filter change must miss the memo"
+        );
+    }
+
+    #[test]
+    fn the_hit_set_page_matches_the_direct_page() {
+        // The temp-table route must be invisible: same rows, same order, same
+        // total. It is only taken when the filter is wide, so the fixture has to
+        // be wide enough to cross `WALK_MIN_HIT_RATE` (0.25%).
+        let mut db = db();
+        let mut rows = Vec::new();
+        for index in 0..600 {
+            let mut value = row(&format!("C:/lib/Kick_{index:04}.wav"), "Drums");
+            value.path = format!("C:/lib/take{:03}/Kick_{index:04}.wav", index % 7);
+            rows.push(value);
+        }
+        db.upsert_batch(&rows).unwrap();
+
+        let mut params = SearchParams::new("kick");
+        params.sort_by = Some(SortColumn::Filename);
+        params.sort_dir = Some(SortDir::Asc);
+        params.limit = 50;
+
+        let direct = db.search(&params).unwrap();
+        let count = db.count_matching(&params).unwrap();
+        assert_eq!(count, 600);
+        // The count materialised the ids, so this page reads the temp table.
+        let from_hits = db.search(&params).unwrap();
+        assert_eq!(direct, from_hits, "the hit-set page must match the direct page");
+
+        for offset in [0u32, 50, 500] {
+            let mut paged = params.clone();
+            paged.offset = offset;
+            // The direct shape is what the hit-set shape must reproduce: same
+            // sort, same filter, only a different way of reaching the ids.
+            let (direct_sql, direct_args) = IndexDb::build_search_sql_shaped(
+                &paged,
+                SOUND_COLUMNS,
+                false,
+                false,
+                &[],
+                None,
+                PageShape::Walk,
+            );
+            assert_eq!(
+                db.search(&paged).unwrap(),
+                db.read_sounds(&direct_sql, &direct_args).unwrap(),
+                "offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_hit_set_is_not_served_after_a_write() {
+        let mut db = db();
+        let mut rows = Vec::new();
+        for index in 0..600 {
+            let mut value = row(&format!("C:/lib/Kick_{index:04}.wav"), "Drums");
+            value.path = format!("C:/lib/take{:03}/Kick_{index:04}.wav", index % 7);
+            rows.push(value);
+        }
+        db.upsert_batch(&rows).unwrap();
+        let mut params = SearchParams::new("kick");
+        params.sort_by = Some(SortColumn::Filename);
+        params.limit = 50;
+        assert_eq!(db.count_matching(&params).unwrap(), 600);
+
+        // A write bumps the index version, so the memo and the ids it described
+        // are both stale. The next page must not read the old temp table, and
+        // the next count must not reuse the old number.
+        // `Aaa` sorts first, so a stale page would visibly miss it.
+        let mut extra = row("C:/lib/take000/Aaa_kick.wav", "Drums");
+        extra.filename = "Aaa_kick.wav".into();
+        db.upsert_batch(&[extra]).unwrap();
+
+        assert_eq!(
+            db.count_matching(&params).unwrap(),
+            601,
+            "the new row must be counted"
+        );
+        let page = db.search(&params).unwrap();
+        assert_eq!(
+            page[0].filename, "Aaa_kick.wav",
+            "the new row must be visible on the next page"
+        );
+    }
+
+    #[test]
+    fn a_wide_filtered_query_materialises_its_own_row_set() {
+        // Width is a property of the filter, not of the sort — the renderer's
+        // count request carries no sort at all. A filtered wide query therefore
+        // takes the hit-set path too, and the ids it stores must already have the
+        // filter applied or the page would show rows the count excluded.
+        let mut db = db();
+        let mut rows = Vec::new();
+        for index in 0..800 {
+            let mut value = row(&format!("C:/lib/Kick_{index:04}.wav"), "Drums");
+            value.path = format!("C:/lib/take{:03}/Kick_{index:04}.wav", index % 7);
+            if index % 4 == 0 {
+                value.category = "Foley".into();
+            }
+            rows.push(value);
+        }
+        db.upsert_batch(&rows).unwrap();
+
+        let mut params = SearchParams::new("kick");
+        params.categories = vec!["Foley".into()];
+        params.sort_by = Some(SortColumn::Filename);
+        params.limit = 50;
+
+        let count = db.count_matching(&params).unwrap();
+        assert_eq!(count, 200, "only the Foley quarter matches");
+        let page = db.search(&params).unwrap();
+        assert_eq!(page.len(), 50);
+        assert!(
+            page.iter().all(|s| s.category == "Foley"),
+            "the page must not contain rows the filter excluded"
+        );
+        assert_eq!(
+            page.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            {
+                let mut expected: Vec<&str> = rows
+                    .iter()
+                    .filter(|r| r.category == "Foley")
+                    .map(|r| r.path.as_str())
+                    .collect();
+                expected.sort_by_key(|p| p.rsplit('/').next().unwrap().to_string());
+                expected.truncate(50);
+                expected
+            }
+        );
     }
 
     #[test]

@@ -236,6 +236,59 @@ rebuild，否则查询用的列和索引描述的列不是同一个东西，升�
 
 **批量 setter 的 `UPDATE` 带差异谓词。** `set_favorite_many` / `set_category_many` / `clear_category_many` / `set_ucs_category_many` 的 `WHERE` 除了主键还带着「这个字段确实要变」的条件。SQLite 的 `changes()` 数的是匹配行而不是变化行，没有谓词时重复点同一个星标会报「改了 1 行」，于是记一条逆操作是空操作的 undo 条目、白跑一遍 FTS 触发器，界面也会重查一次什么都没变的列表。
 
+### 搜索的分页形状（1M 库实测）
+
+宽前缀（`s` 命中 96%、`wav` 97%）曾经要 8.4 秒才画出首屏，而 `kick` 只要 41 ms——
+所以问题不是「库大」，是命中率超过约 5% 之后两条路径各自退化。三处改动合起来把 `s` 降到 1.8 秒：
+
+**计数不为计数而 JOIN。** `sounds_fts` 是 external-content 表，`rowid` 就是 `sounds.id`，为了统一
+SQL 形状去 JOIN `sounds` 纯属多余，而且是每个命中一次回表。无子句时直接
+`SELECT COUNT(*) FROM sounds_fts WHERE … MATCH ?`；有子句时 `sounds s WHERE s.id IN (SELECT rowid
+FROM sounds_fts …) AND …`，让 SQLite 选过滤条件能用的索引。1M 库实测 `wav` 39.2 s → 142 ms，
+`s` 43.7 s → 1.09 s。
+
+**翻页按命中率分流（`PageShape::{Sort, Walk}`）。** 命中率低时现状形状是对的；命中率高时反向做：
+沿 `idx_filename` 顺序走表、用命中集做成员判断、取满一页就停，`EXPLAIN` 变成
+`SCAN s USING INDEX idx_filename` + FTS bloom filter，没有 temp sort。两个常量：
+`WALK_MIN_HIT_RATE = 0.0025`（实测交叉点在 0.2%–0.25%，0.25% 是安全侧）与
+`WALK_MAX_SCAN_ROWS = 200_000`。**第二个不是可选项**：命中率单独不够，同样 2% 命中率、offset 20000
+时走查要扫 98 万行（660 ms）而排序只要 290 ms，只有「命中率够高且这一页不用走太远」才走走查。
+
+**`INDEXED BY idx_filename` 是硬约束，不是提示。** 不加时 SQLite 一律选 rowid 回表 + temp sort
+（`IN` 写法 3917 ms、JOIN 写法 4415 ms），加了才是 1187 ms，`ANALYZE` 不改变这个选择。代价是索引
+不存在时**直接报错**而不是退化成慢查询，所以 `open` 时读一次 `sqlite_master` 记进
+`IndexDb::filename_index`（另一个连接 drop 掉索引这件事已经坑过 `summary`）。只有
+`SortColumn::Filename` 走走查：`idx_filename` 是唯一能消除 temp sort 的排序列，而且它不在
+`begin_bulk` 的 DROP 列表里；其它排序列实测更差（`bpm` 55 s、`category` 11 s）。
+
+**宽命中集物化一次，喂计数和翻页。** 宽前缀的计数和翻页各自都要付一次完整 FTS 扫描——
+`s` 的翻页即使 `LIMIT 1` 也要 1.5 s，因为 SQLite 对 `MATCH` 是整块物化的。所以计数把 id 写进
+`temp._search_hits`（`WITHOUT ROWID` + 整数主键），计数变成扫这张临时表（0.1 ms），翻页变成沿
+`idx_filename` 走 35 ms。实测 `s` 2.34 s → 1.52 s、`wav` 686 ms → 509 ms，行集逐行相等。
+`CountMemo`（key = `SearchParams::filter_key()`，stamp = `index_version`）让两者共享一次扫描；
+写入会 bump `index_version`，所以过期 memo 自然失效，不需要每个写路径记得清缓存。
+**只对宽命中集启用**，窄过滤走原路——临时表在那边是纯开销。`search()` 自己也会物化，因为
+「计数先跑」不可靠：memo 只存一个 filter，页面可能来自另一个查询的计数之后。
+
+**`s.id ASC` 是文件名排序的显式 tiebreak，不能去掉。** 库里 12.5 万组重名文件名，两条形状在没有
+tiebreak 时返回的并列行顺序不同——实测 `s` 首屏是两套不同的 500 行。加上之后 1M 库上
+`kick`/`loop`/`sample`/`01`/`wav`/`s` × 升/降序 × offset 0/500/5000/20000 全部逐行相等，
+而且不改变旧输出（旧形状加不加结果相同）。
+
+**`WITH page` 包装器只对排序形状保留。** 它的作用是别让「同描述计数」这个相关子查询跑在被排序
+丢掉的行上；走查取满一页就停、根本不碰后面的行，而包装器在 500 行页上要多花约 200 ms
+（`kick` 26 ms vs 251 ms）。
+
+**`search()` 的空结果探测用 `EXISTS`**，不再数完整个命中集去问「有没有」。
+
+被否决的备选（附实测，避免重复试）：临时表物化命中集再 join（比走查差 2–4 倍）；`IN (subquery)`
+不加 `INDEXED BY`（优化器仍选 rowid 回表）；`CROSS JOIN` 强制顺序（`s` 519 秒）；`INDEXED BY` +
+相关子查询 `EXISTS`（`kick` 76 秒）；非 filename 排序列也走索引（索引顺序与 ORDER BY 不匹配，
+temp sort 更贵）；`ANALYZE`（该库没有 `sqlite_stat1`，且不是瓶颈）。
+
+`s` 剩下的 1.8 秒是 FTS 扫描本身的成本：`COUNT(*)` 在 96 万命中上就要 1.9 秒。再降只能改索引
+结构（例如给 FTS 预先分桶），不在当前范围。
+
 ## folders
 
 两条来自参考实现、值得原样保留的做法：

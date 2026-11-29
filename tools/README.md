@@ -90,7 +90,7 @@ node tools/check-favorite.mjs       # 星标不重查（epoch 不变、无骨架
 node tools/check-inspector.mjs      # 详情面板布局/宽度/点击语义、点击后侧栏同步、新 profile 默认列；封面列、批量缩略图、隐藏列零请求（加 http://localhost:1420 时也测 inspect_sound）
 node tools/check-inspector-live.mjs # 真实文件：内嵌/sidecar 封面、48px 缩略图、512px 面板图、四源标签、标签与封面点击
 node tools/check-shipped.mjs [port] # 打包产物：版本、ASIO、设备、新控件（跑解压出来的 exe）
-node tools/check-stress.mjs [port]  # 压力测试：仅在前后端数据结构/算法有破坏性改动时运行
+node tools/check-stress.mjs [port] [--strict]  # 压力测试 + 搜索耗时（p50/p95）；仅数据/算法破坏性改动时跑
 node tools/shot.mjs [out.png]       # 截图
 node tools/shot-themes.mjs [dir]    # 每套主题一张截图
 ```
@@ -118,6 +118,54 @@ fixture 自己开一个 Vite 页面，因此能直接读 `search` 的 payload、
 只断言 DOM 结构与 IPC 应答、不读任何文案，两者都不需要固定 locale。
 
 `check-stress.mjs` 不属于常规检查串。仅当修改前端或后端的数据结构/算法，且改动可能破坏搜索、窗口分页或试听并发行为时运行；它会快速发起查询与试听请求，但不会改动分类或收藏数据。
+
+**它同时输出耗时，且预算随库大小缩放。** 每个断言带 `[N ms]`；末尾 `search latency` 一节按真实 IPC
+口径（`count_matching` / `search`，含 serde 与 `spawn_blocking`）对五种计数、五种翻页和两次
+「提交词条到画出真实行」各测 5 次，打印 p50 / p95 / max。预算是 `floor + 行数/100000 × per100k`。
+
+超预算默认**只报告不改退出码**（机器慢不等于功能坏）；要它变成失败就传 `--strict` 或
+`MIO_STRESS_STRICT=1`。
+
+**预算不按当前实测值定，按修好之后应该在的位置定。** 照现状定的预算永远只能通过——1M 库上的退化
+就是这样被漏掉的。它盯的是两处缺陷（1,006,569 行库实测），这两处**已经修好**，所以现在
+`--strict` 是绿的；下次有人把其中一处改回去，这三条会重新变红：
+
+| 缺陷 | 实测 |
+| --- | --- |
+| `count_search_mode` 为了计数去 JOIN `sounds`，而 FTS 扫描已经给出全部 rowid | `wav` 带 JOIN **18.0 s**，去掉 JOIN **0.22 s** |
+| `build_search_sql_for` 按 `s.filename` 排序，SQLite 必须物化全部命中 id 再走 temp B-tree 才取 500 行 | `s` 排序后 **2.9 s**，去掉 ORDER BY **1.2 s** |
+
+用户感受到的是两者相加：1M 库上输入 `s` 到画出真实行 **8.4 秒**，289k 参考库上 2.1 秒。
+正常词条（`kick`）在 1M 库上是 0.48 秒，所以这不是"库大"的问题，是宽前缀触发的两条路径。
+
+**修好之后（1M 库，`mio-cli` 一次新连接 + `count_matching` + 首页 500 行，取三次最小值）：**
+
+| 用例 | 命中 | 修前 count+page | 修后 count+page |
+| --- | --- | --- | --- |
+| `kick` | 2.4% | 41 ms | **69 ms** |
+| `loop` | 6.5% | 327 ms | **100 ms** |
+| `sample` | 21.8% | 893 ms | **162 ms** |
+| `01` | 27.9% | 2970 ms | **180 ms** |
+| `wav` | 96.9% | 6705 ms | **435 ms** |
+| `s` | 95.8% | 8197 ms | **1820 ms** |
+
+`kick`/`loop` 这个口径比纯 SQL 慢一点（冷连接 + serde），纯 SQL 是 17–30 ms。
+
+`s` 剩下的 1.8 s 是 FTS 扫描本身的成本：`SELECT COUNT(*) FROM sounds_fts WHERE sounds_fts MATCH ?`
+在 96 万命中上就要 1.9 s，`LIMIT 1` 的翻页也要 1.5 s——命中集在 SQLite 里是整块物化的，
+页大小不影响它。所以宽命中集的计数把 id 写进 `temp._search_hits`，计数变成扫这张临时主键
+（0.1 ms），翻页变成沿 `idx_filename` 走 35 ms。实测 `s` 2.34 s → 1.52 s、`wav` 686 ms →
+509 ms，行集逐行相等。只对宽命中集启用；窄过滤走原路，临时表在那边是纯开销。
+
+**分流阈值是按实测交叉点定的，不是拍的**：命中率 <0.25% 用现状排序形状，否则沿 `idx_filename`
+走查；走查还要满足「扫过的行数 ≤ 20 万」，因为同样 2% 命中率、offset 20000 时走查要扫 98 万行
+（660 ms）而排序只要 290 ms。两个常量在 `db.rs` 顶部，注释里带来源表。
+
+**`s.id ASC` 是文件名排序的显式 tiebreak，不能去掉。** 库里 12.5 万组重名文件名，两条形状在没有
+tiebreak 时返回的并列行顺序不同——实测 `s` 首屏是两套不同的 500 行。加上之后 1M 库上
+`kick`/`loop`/`sample`/`01`/`wav`/`s` × 升/降序 × offset 0/500/5000/20000 全部逐行相等，
+而且不改变旧输出（旧形状加不加 tiebreak 结果相同）。
+
 
 `check-favorite.mjs` 创建临时库，验证单行和按路径多选收藏保留列表缓存、「只看收藏」中取消星标移出该行，以及全选收藏和撤销会刷新缓存窗口。脚本只编辑临时库，结束后关闭它并切回原来的库。
 

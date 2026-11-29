@@ -14,6 +14,27 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-11-29 10:40 · opencode · 1M 库宽前缀搜索：计数去 JOIN + 命中率分流走查 + 命中集物化
+
+- 改：`crates/mio-index/src/db.rs`。三处，按 `docs/todo-search-perf.md` 的两处缺陷 + 一处加做：
+  1. 计数分支不再为计数 JOIN `sounds`——无子句走 `SELECT COUNT(*) FROM sounds_fts WHERE ... MATCH ?`，
+     有子句走 `sounds s WHERE s.id IN (SELECT rowid FROM sounds_fts ...) AND ...`（`build_search_sql_shaped`）。
+  2. 翻页按命中率分流：新增 `PageShape::{Sort,Walk}`、`choose_shape`、`WALK_MIN_HIT_RATE = 0.0025`、
+     `WALK_MAX_SCAN_ROWS = 200_000`。宽命中集沿 `INDEXED BY idx_filename` 走查，不再对全部命中做 temp sort。
+  3. 宽命中集的计数把 id 写进 `temp._search_hits`，计数变扫临时主键、翻页变 35 ms 索引走查。
+     `CountMemo`（key = `SearchParams::filter_key()`，stamp = `index_version`）让 count 与 page 共享一次扫描。
+  4. `search_order` 给文件名排序加 `, s.id ASC` 显式 tiebreak，并抽出 `order_tail` 供 `WITH page` 外层复用。
+  5. `search()` 的空结果探测改用 `EXISTS`（`has_prefix_hits`）。
+- 关键实测（1M 库，`count_matching` + 首页 500 行）：`kick` 41→69 ms、`loop` 327→100 ms、
+  `sample` 893→162 ms、`01` 2970→180 ms、`wav` 6705→435 ms、`s` 8197→1820 ms。
+  289k 参考库 `s` 约 2100→311 ms，其余持平或更快。
+- 正确性：1M 库 `kick`/`loop`/`sample`/`01`/`wav`/`s` × offset 0/500/5000/20000 与旧形状**逐行相等**；
+  18 组过滤（6 filter × 3 词）计数与行集全部相等。`s.id` tiebreak 不改变旧输出（旧形状加不加结果相同）。
+- 验证：`cargo test --release` 全绿（mio-index 164 个，新增 9 个）；`check-stress.mjs --strict` 退出码 0
+  （`page - broad prefix "s"` 26 ms / 预算 323 ms）；`check-favorite`、`check-tags`、`check-scroll-deep` 通过。
+- 文档：`docs/todo-search-perf.md` 按惯例实现后删除，耐久部分（三处改法、两个阈值常量的实测来源、
+  `s.id` tiebreak 的必要性、被否决的备选）已并入 `docs/index.md` 的「db → 搜索的分页形状」一节。
+
 ## 2026-11-28 21:00 · antigravity · 打包并发布 v0.3.1
 
 - 改：同步 `Cargo.toml` / `Cargo.lock`、`crates/mio-app/tauri.conf.json`、`tools/check-shipped.mjs` 版本号至 `0.3.1`，构建含 ASIO 的 Windows x64 NSIS 安装包（4.76 MiB）。
