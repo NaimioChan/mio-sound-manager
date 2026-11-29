@@ -16,7 +16,7 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 2026-11-29 10:40 · opencode · 1M 库宽前缀搜索：计数去 JOIN + 命中率分流走查 + 命中集物化
 
-- 改：`crates/mio-index/src/db.rs`。三处，按 `docs/todo-search-perf.md` 的两处缺陷 + 一处加做：
+- 改：`crates/mio-index/src/db.rs`。三处，按当时 `docs/todo-search-perf.md` 的两处缺陷 + 一处加做：
   1. 计数分支不再为计数 JOIN `sounds`——无子句走 `SELECT COUNT(*) FROM sounds_fts WHERE ... MATCH ?`，
      有子句走 `sounds s WHERE s.id IN (SELECT rowid FROM sounds_fts ...) AND ...`（`build_search_sql_shaped`）。
   2. 翻页按命中率分流：新增 `PageShape::{Sort,Walk}`、`choose_shape`、`WALK_MIN_HIT_RATE = 0.0025`、
