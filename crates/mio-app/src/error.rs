@@ -60,6 +60,17 @@ impl AppError {
     }
 }
 
+/// A Win32 / COM failure, for the two places that call Windows directly (the
+/// clipboard and the update check's WinHTTP session). Written as a `From` impl
+/// rather than a wrapper variant so `?` keeps those functions readable; the
+/// call site still names itself in the message when it can.
+#[cfg(windows)]
+impl From<windows::core::Error> for AppError {
+    fn from(error: windows::core::Error) -> Self {
+        Self::Internal(format!("windows call failed: {error}"))
+    }
+}
+
 /// Tauri turns a failed command into a rejected promise carrying whatever the
 /// error serialises to. Serialising as the bare message keeps JS-side handling
 /// simple (`catch (e) => e`) and keeps stack-trace noise out of the UI.

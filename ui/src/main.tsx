@@ -7,6 +7,7 @@ import { App } from './App'
 import { LOCALES, locale } from './i18n'
 import { applyTheme, installThemeDebugHook, loadThemeId } from './theme'
 import { installZoomDebugHook } from './zoom'
+import { installUpdateDebugHook } from './update'
 
 // iX is a set of web components: the CSS alone renders nothing, the element
 // definitions have to be registered before the first `<ix-…>` tag is upgraded.
@@ -30,6 +31,10 @@ installThemeDebugHook()
 // Same for the interface scale: `check-tags.mjs` measures `innerWidth` at two
 // factors rather than trusting the select's own value.
 installZoomDebugHook()
+// And for the update check: a shipped build is always the newest release, so
+// `check-edit-menu.mjs` fakes the answer through this hook rather than reaching
+// for a network that will not cooperate.
+installUpdateDebugHook()
 
 const root = document.getElementById('root')
 if (!root) throw new Error('#root is missing from index.html')

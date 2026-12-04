@@ -14,6 +14,31 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-04 08:10 · opencode · 安装包品牌 + 关闭原生右键 + 0.3.3 更新检查
+
+- 改（安装包）：`bundle.windows.nsis` 加 `installerIcon` / `uninstallerIcon`（`icons/icon.ico`）、
+  `headerImage`、`sidebarImage`。新增 `tools/make-installer-art.py` 从品牌图生成
+  `crates/mio-app/icons/nsis/{header,sidebar}.bmp`（150×57 / 164×314，白底 24 位，NSIS 只认 BMP 且无 alpha）。
+- 改（右键菜单）：`lib.rs` 的 `setup` 里通过 WebView2 `SetAreDefaultContextMenusEnabled(false)` 关掉原生菜单。
+  新增 `ui/src/editmenu.ts` 接管文本框的剪切/复制/粘贴/全选（`composedPath()` 穿 shadow root 找 iX 内部
+  `<input>`；粘贴走新命令 `clipboard_read`，因为 WebView2 不给 `navigator.clipboard.readText` 权限），
+  `crates/mio-app/src/clipboard.rs` 用 Win32 实现读写。新 i18n 键 `editMenu.*`。
+- 改（更新检查）：新增 `crates/mio-app/src/update.rs`（WinHTTP 拉 `/releases/latest`，语义化版本比较，
+  下载 `_x64-setup.exe` 到 cache 并启动后 `app.exit(0)`）与 `ui/src/update.ts`（失败一律静默）。
+  `App.tsx` 启动静默查一次；右下角版本号从 `<span>` 变成按钮，有更新时加 `.has-update` 高亮，
+  点击 = 无更新则重查、有更新则安装。`__mioUpdate.fake()` 是给 CDP 测试的假响应钩子
+  （`__TAURI_INTERNALS__.invoke` 是 `writable:false`，改不了）。
+- 版本：`Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `check-shipped.mjs` / 三份 README 徽章 → `0.3.3`。
+- 验证：`cargo test -p mio-app --release --lib` 40 项过（含新增的剪贴板往返与版本比较）；
+  `tauri build --features asio --bundles nsis` 出 4.81 MiB 安装包，`installer.nsi` 里四个品牌 define 都指向
+  `crates/mio-app/icons/`；静默安装覆盖升级后，setup.exe 与 uninstall.exe 的图标都是 M（32×32 提取确认），
+  装机版 `check-shipped.mjs` 全过（`0.3.3`、ASIO、cover、inspector、`get_cover_thumbnails`）；
+  新增 `tools/check-edit-menu.mjs` 13 项过（版本号可点/高亮、右键编辑菜单、真粘贴、字段外右键不弹）；
+  `check-interactions` / `check-layout` / `check-favorite` / `check-i18n` 在装机版上全过。
+  原生菜单确已消失：右键后 `FindWindow("#32768")` 为 0，页面里也没有 `.menu`。
+- 遗留：`check-shipped` 的 cover 列在本机会失败，原因同 0.3.2 条目——本机 `mio:column-hidden` 里藏着 `cover`，
+  不是打包问题（临时移除后 21 项全过，随后已复原该 profile 值）。
+
 ## 2026-11-29 20:40 · opencode · 打包并发布 v0.3.2（草稿待审）
 
 - 改：同步 `Cargo.toml` / `Cargo.lock`、`crates/mio-app/tauri.conf.json`、`tools/check-shipped.mjs`、三份 README 徽章至 `0.3.2`。

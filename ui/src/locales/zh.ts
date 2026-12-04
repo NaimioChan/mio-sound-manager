@@ -49,6 +49,16 @@ export const zh: Record<MessageKey, string> = {
   'status.noDevice': '音频设备不可用',
   'status.enginePeriod': '引擎周期 {ms} ms',
   'status.selected': '已选 {count} 项',
+  'status.updateAvailable': '发现新版本 {version}，点击安装',
+  'status.updateCheck': '检查更新',
+  'status.updateChecking': '正在检查更新…',
+  'status.updateDownloading': '正在下载 {version}…',
+  'status.updateFailed': '更新安装失败：{reason}',
+
+  'editMenu.cut': '剪切',
+  'editMenu.copy': '复制',
+  'editMenu.paste': '粘贴',
+  'editMenu.selectAll': '全选',
 
   'menu.play': '播放',
   'menu.addFavorite': '加入收藏',

@@ -13,7 +13,8 @@ import {
   type PlaybackError,
   type SoundRow,
   type UcsFacet,
-  type UcsCategory
+  type UcsCategory,
+  type UpdateInfo
 } from './ipc'
 import {
   SoundTable,
@@ -40,12 +41,14 @@ import { UNCATEGORIZED, categoryName, editKindName, t } from './i18n'
 import { formatBpm, sampleRateLabel } from './format'
 import { ICON } from './icons'
 import { focusedElement, isTextEntry } from './keyboard'
+import { cutSelection, editableAt, insertText, selectAll, selectedText } from './editmenu'
 // The product mark, next to the name in the top bar. A file rather than inline
 // SVG: Vite hashes and emits it, so the CSP's `img-src 'self'` covers it and the
 // logo stays one asset instead of a second copy of the paths.
 import brandLogo from './assets/brand.svg'
 import { applyTheme, loadThemeId } from './theme'
 import { applyZoom, loadZoom } from './zoom'
+import { findUpdate } from './update'
 
 /**
  * The message `AppError::Superseded` serialises to.
@@ -347,6 +350,26 @@ export function App() {
   const [notice, setNotice] = createSignal<string | null>(null)
   const [metadataFailureShown, setMetadataFailureShown] = createSignal('')
   const [appVersion, setAppVersion] = createSignal('')
+  /**
+   * The newer release, when one was found. `null` covers both "up to date" and
+   * "the check failed": neither is something the window has to say out loud.
+   */
+  const [update, setUpdate] = createSignal<UpdateInfo | null>(null)
+  /** A check is in flight, so a second click does not start another. */
+  const [updateChecking, setUpdateChecking] = createSignal(false)
+  /** The version being downloaded, so the label can say what it is doing. */
+  const [updateDownloading, setUpdateDownloading] = createSignal('')
+  /**
+   * The text field a right-click landed in, with the point to open the menu at.
+   * A separate signal from `menu` because the panel is the same component with a
+   * different item list; sharing one signal would make the row menu's builder
+   * have to narrow a union on every read.
+   */
+  const [editMenu, setEditMenu] = createSignal<{
+    x: number
+    y: number
+    field: ReturnType<typeof editableAt>
+  } | null>(null)
 
   /** A blocking index pass is running; the window is locked behind the overlay. */
   const [indexing, setIndexing] = createSignal<{ label: string; progress: IndexProgress | null } | null>(
@@ -1795,7 +1818,8 @@ export function App() {
       !settingsOpen() &&
       !menu() &&
       !libMenu() &&
-      !folderMenu()
+      !folderMenu() &&
+      !editMenu()
     ) {
       event.preventDefault()
       void togglePlayback()
@@ -1826,6 +1850,7 @@ export function App() {
       if (folderMenu()) setFolderMenu(null)
       else if (libMenu()) setLibMenu(null)
       else if (menu()) setMenu(null)
+      else if (editMenu()) setEditMenu(null)
       else if (settingsOpen()) setSettingsOpen(false)
     }
   }
@@ -1846,6 +1871,100 @@ export function App() {
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
+  }
+
+  /**
+   * Ask GitHub whether there is a newer release.
+   *
+   * Called once on mount (silently: nothing is shown unless there is something
+   * to install) and again when the version label is clicked. `null` covers both
+   * "up to date" and "could not ask", which is why a failure never surfaces.
+   */
+  const checkForUpdate = () => {
+    if (updateChecking() || updateDownloading()) return
+    setUpdateChecking(true)
+    void findUpdate()
+      .then((found) => {
+        if (found) setUpdate(found)
+      })
+      .finally(() => setUpdateChecking(false))
+  }
+
+  /** Download and run the installer. The process exits; nothing comes back. */
+  const installUpdate = () => {
+    const found = update()
+    if (!found?.assetUrl || updateDownloading()) return
+    setUpdateDownloading(found.version)
+    void api.installUpdate(found.assetUrl, found.assetName ?? 'mio-setup.exe').catch((e) => {
+      setUpdateDownloading('')
+      setNotice(t('status.updateFailed', { reason: String(e) }))
+    })
+  }
+
+  /**
+   * The version label's click. With no update it is a manual re-check; with one
+   * it installs. That is the whole reason the label is a button.
+   */
+  const onVersionClick = () => {
+    if (update()) installUpdate()
+    else checkForUpdate()
+  }
+
+  /**
+   * A right-click on a text field: open the hand-drawn Cut/Copy/Paste menu.
+   *
+   * The native menu is off for the whole window (see `crates/mio-app/src/lib.rs`),
+   * so this is what keeps a text field usable. Everything else in the window
+   * handles its own `contextmenu`; this listener only fires when the event got
+   * through to the document, which means the click landed on no target of ours.
+   */
+  const onDocumentContextMenu = (event: MouseEvent) => {
+    const field = editableAt(event)
+    if (!field) return
+    event.preventDefault()
+    setEditMenu({ x: event.clientX, y: event.clientY, field })
+  }
+
+  const editMenuItems = (): MenuItem[] => {
+    const field = editMenu()?.field
+    if (!field) return []
+    const selection = selectedText(field)
+    return [
+      {
+        id: 'cut',
+        label: t('editMenu.cut'),
+        shortcut: 'Ctrl+X',
+        disabled: !field.writable || selection === '',
+        onSelect: () => {
+          const removed = cutSelection(field)
+          if (removed) void api.clipboardWrite(removed).catch(() => {})
+        }
+      },
+      {
+        id: 'copy',
+        label: t('editMenu.copy'),
+        shortcut: 'Ctrl+C',
+        disabled: selection === '',
+        onSelect: () => {
+          if (selection) void api.clipboardWrite(selection).catch(() => {})
+        }
+      },
+      {
+        id: 'paste',
+        label: t('editMenu.paste'),
+        shortcut: 'Ctrl+V',
+        disabled: !field.writable,
+        onSelect: () => {
+          void api
+            .clipboardRead()
+            .then((text) => {
+              if (text) insertText(field, text)
+            })
+            .catch(() => {})
+        }
+      },
+      { id: 'select-all', label: t('editMenu.selectAll'), onSelect: () => selectAll(field) }
+    ]
   }
 
   onMount(() => {
@@ -1869,7 +1988,12 @@ export function App() {
       .catch(() => {})
     void refresh()
     window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('contextmenu', onDocumentContextMenu)
     onCleanup(() => window.removeEventListener('keydown', onKeyDown))
+    onCleanup(() => window.removeEventListener('contextmenu', onDocumentContextMenu))
+    // The update check is silent: `checkForUpdate` only sets a signal when the
+    // API answered with a newer tag, and a failed check is swallowed inside it.
+    checkForUpdate()
   })
 
   /**
@@ -2272,7 +2396,25 @@ export function App() {
         </Show>
 
         <Show when={appVersion()}>
-          {(version) => <span class="dim status-version">v{version()}</span>}
+          {(version) => (
+            <button
+              class={update() ? 'status-version has-update' : 'status-version'}
+              data-update={update()?.version ?? undefined}
+              onClick={onVersionClick}
+              disabled={updateChecking() || updateDownloading() !== ''}
+              title={
+                updateDownloading()
+                  ? t('status.updateDownloading', { version: updateDownloading() })
+                  : update()
+                    ? t('status.updateAvailable', { version: `v${update()!.version}` })
+                    : t('status.updateCheck')
+              }
+            >
+              {updateDownloading()
+                ? t('status.updateDownloading', { version: updateDownloading() })
+                : `v${version()}`}
+            </button>
+          )}
         </Show>
       </footer>
 
@@ -2305,6 +2447,17 @@ export function App() {
             y={current().y}
             items={folderMenuItems()}
             onClose={() => setFolderMenu(null)}
+          />
+        )}
+      </Show>
+
+      <Show when={editMenu()}>
+        {(current) => (
+          <ContextMenu
+            x={current().x}
+            y={current().y}
+            items={editMenuItems()}
+            onClose={() => setEditMenu(null)}
           />
         )}
       </Show>

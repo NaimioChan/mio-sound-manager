@@ -47,6 +47,23 @@ tauri-plugin-log = "2"
 # Thumbnails and the inspector's 512px picture. Only the four formats a sidecar
 # can realistically be; JPEG and PNG are the only things it writes back.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+# The native context menu is switched off through the WebView2 controller, which
+# is the only interface that exposes `AreDefaultContextMenusEnabled`. Tauri depends
+# on this crate itself for `with_webview`, so it is already in the graph; naming it
+# here pins the version the code compiles against.
+webview2-com = "0.39"
+# WinHTTP for the update check, and the clipboard for the text fields' edit menu.
+# Both are Win32 calls on a Windows-only app: pulling in `reqwest` (and with it a
+# TLS stack built by CMake) for one GET would be the larger dependency.
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+]
 
 [dev-dependencies]
 tempfile = "3"

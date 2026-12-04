@@ -17,6 +17,7 @@ use crate::error::{AppError, AppResult};
 use crate::history::EditKind;
 use crate::library::{self, Library, MetadataStatus};
 use crate::state::{AppState, LoopState};
+use crate::update::UpdateInfo;
 
 /// Everything the window needs at startup, in one round trip.
 ///
@@ -1082,6 +1083,46 @@ pub fn reveal_in_folder(app: tauri::AppHandle, path: String) -> AppResult<()> {
     app.opener()
         .reveal_item_in_dir(&path)
         .map_err(|e| AppError::internal(format!("reveal failed: {e}")))
+}
+
+/// Read the clipboard as text, for the text fields' own edit menu.
+///
+/// The renderer cannot call `navigator.clipboard.readText` without a permission
+/// prompt, and `execCommand('paste')` is refused in a webview, so Paste has to
+/// come through here. Blocking is fine: `async` keeps it off the main thread.
+#[tauri::command]
+pub async fn clipboard_read() -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(crate::clipboard::read_text)
+        .await
+        .map_err(|e| AppError::internal(format!("clipboard task failed: {e}")))?
+}
+
+/// Write text to the clipboard. The symmetric half of [`clipboard_read`].
+#[tauri::command]
+pub async fn clipboard_write(text: String) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::clipboard::write_text(&text))
+        .await
+        .map_err(|e| AppError::internal(format!("clipboard task failed: {e}")))?
+}
+
+/// Ask GitHub for the newest release; `None` means this build is current.
+///
+/// Never fails in a way the caller has to handle: an offline machine, a proxy
+/// that blocks the API and a rate limit all resolve to `None`, because none of
+/// them is something the user asked about.
+#[tauri::command]
+pub async fn check_update() -> AppResult<Option<UpdateInfo>> {
+    tauri::async_runtime::spawn_blocking(crate::update::check)
+        .await
+        .map_err(|e| AppError::internal(format!("update task failed: {e}")))?
+}
+
+/// Download the new installer, start it, and quit so it can replace this exe.
+#[tauri::command]
+pub async fn install_update(app: tauri::AppHandle, url: String, name: String) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::update::install(&app, &url, &name))
+        .await
+        .map_err(|e| AppError::internal(format!("update task failed: {e}")))?
 }
 
 /// One raw tag value, as the inspector shows it.

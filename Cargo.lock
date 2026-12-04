@@ -2445,7 +2445,7 @@ dependencies = [
 
 [[package]]
 name = "mio-app"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "image",
  "log",
@@ -2461,11 +2461,13 @@ dependencies = [
  "tauri-plugin-opener",
  "tempfile",
  "thiserror 2.0.21",
+ "webview2-com",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "mio-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "mio-engine",
@@ -2477,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "mio-engine"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "arc-swap",
  "asio-sys",
@@ -2493,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "mio-index"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aho-corasick",
  "log",

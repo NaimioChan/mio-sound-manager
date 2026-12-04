@@ -6,7 +6,7 @@ A local audio sample manager for Windows, built for music production and sound d
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
 ![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-green)
-![Version](https://img.shields.io/badge/version-0.3.2-orange)
+![Version](https://img.shields.io/badge/version-0.3.3-orange)
 
 ![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri%202-24C8D8?logo=tauri&logoColor=white)

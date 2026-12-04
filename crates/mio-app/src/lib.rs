@@ -17,6 +17,7 @@
 //! anything the UI does.
 
 mod audio_config;
+mod clipboard;
 mod commands;
 mod covers;
 mod error;
@@ -24,6 +25,7 @@ mod history;
 mod library;
 mod session;
 mod state;
+mod update;
 
 pub use commands::{
     AppStatus, AudioDeviceDto, FacetDto, FolderNodeDto, HistoryState, IndexProgress, LibraryStatus,
@@ -87,6 +89,29 @@ pub fn run() {
             }
 
             app.manage(state);
+
+            // The webview's own context menu is off. Every right-click this app
+            // wants is drawn by `ContextMenu.tsx`, and the native one is the only
+            // place a menu appears that does not follow the theme, cannot be
+            // translated, and offers Reload / Save image as / Inspect — three
+            // things a sample browser never means to offer. The text fields get
+            // a hand-drawn Cut/Copy/Paste menu instead, backed by `clipboard.rs`.
+            //
+            // `with_webview` runs the closure on the webview thread; the WebView2
+            // controller is only reachable from there.
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.with_webview(|webview| unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings;
+                    let settings: Result<ICoreWebView2Settings, _> =
+                        webview.controller().CoreWebView2().and_then(|core| core.Settings());
+                    match settings {
+                        Ok(settings) => {
+                            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                        }
+                        Err(e) => log::warn!("could not reach WebView2 settings: {e}"),
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -134,6 +159,10 @@ pub fn run() {
             commands::reveal_in_folder,
             commands::inspect_sound,
             commands::get_cover_thumbnails,
+            commands::clipboard_read,
+            commands::clipboard_write,
+            commands::check_update,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Mio Sound Manager")

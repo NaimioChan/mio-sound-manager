@@ -50,6 +50,17 @@ export const en = {
   'status.noDevice': 'audio device unavailable',
   'status.enginePeriod': 'engine period {ms} ms',
   'status.selected': '{count} selected',
+  'status.updateAvailable': 'Version {version} is available — click to install',
+  'status.updateCheck': 'Check for updates',
+  'status.updateChecking': 'Checking for updates…',
+  'status.updateDownloading': 'Downloading version {version}…',
+  'status.updateFailed': 'The update could not be installed: {reason}',
+
+  // --------------------------------------------------------- text field menu
+  'editMenu.cut': 'Cut',
+  'editMenu.copy': 'Copy',
+  'editMenu.paste': 'Paste',
+  'editMenu.selectAll': 'Select All',
 
   // -------------------------------------------------------------- row menu
   'menu.play': 'Play',

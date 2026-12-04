@@ -287,6 +287,17 @@ export interface MatchingEditRequest {
   limit?: number
 }
 
+/** A newer release than the running build. */
+export interface UpdateInfo {
+  /** The tag without its `v`, so the label reads `v0.3.3`. */
+  version: string
+  /** The release page, for the notes. */
+  pageUrl: string
+  /** The `_x64-setup.exe` asset, when the release carries one. */
+  assetUrl: string | null
+  assetName: string | null
+}
+
 export const api = {
   status: () => invoke<AppStatus>('get_status'),
 
@@ -490,7 +501,33 @@ export const api = {
    * omitted, so the caller must draw a placeholder for every key it asked for
    * and did not get back.
    */
-  coverThumbnails: (keys: string[]) => invoke<CoverThumb[]>('get_cover_thumbnails', { keys })
+  coverThumbnails: (keys: string[]) => invoke<CoverThumb[]>('get_cover_thumbnails', { keys }),
+
+  /**
+   * The text on the clipboard.
+   *
+   * The renderer's own edit menu cannot read it: Chromium refuses
+   * `navigator.clipboard.readText` in a webview without a prompt, and
+   * `execCommand('paste')` is disabled outright. Win32 has no such opinion.
+   */
+  clipboardRead: () => invoke<string>('clipboard_read'),
+
+  clipboardWrite: (text: string) => invoke<void>('clipboard_write', { text }),
+
+  /**
+   * The newest published release, or `null` when this build is current.
+   *
+   * Resolves `null` for every failure too — offline, rate-limited, a proxy that
+   * blocks the API. The caller never has to distinguish "no update" from "could
+   * not ask", because both mean the same thing to a user.
+   */
+  checkUpdate: () => invoke<UpdateInfo | null>('check_update'),
+
+  /**
+   * Download the new installer, start it, and quit. Does not resolve in the
+   * normal case: the process exits so the installer can replace the exe.
+   */
+  installUpdate: (url: string, name: string) => invoke<void>('install_update', { url, name })
 }
 
 /**

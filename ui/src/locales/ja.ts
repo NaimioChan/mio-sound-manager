@@ -53,6 +53,16 @@ export const ja: Record<MessageKey, string> = {
   'status.noDevice': 'オーディオデバイスを利用できません',
   'status.enginePeriod': 'エンジン周期 {ms} ms',
   'status.selected': '{count} 件選択',
+  'status.updateAvailable': 'バージョン {version} があります。クリックでインストール',
+  'status.updateCheck': '更新を確認',
+  'status.updateChecking': '更新を確認しています…',
+  'status.updateDownloading': 'バージョン {version} をダウンロードしています…',
+  'status.updateFailed': '更新をインストールできませんでした: {reason}',
+
+  'editMenu.cut': '切り取り',
+  'editMenu.copy': 'コピー',
+  'editMenu.paste': '貼り付け',
+  'editMenu.selectAll': 'すべて選択',
 
   'menu.play': '再生',
   'menu.addFavorite': 'お気に入りに追加',

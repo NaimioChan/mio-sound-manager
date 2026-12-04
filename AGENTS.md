@@ -48,6 +48,7 @@ node tools/check-tags.mjs           # 侧栏模式下拉/旧键迁移、列宽�
 node tools/check-favorite.mjs       # 星标不重查（epoch/骨架/searching）、字形延迟、侧栏计数、undo、收藏过滤下必须重查
 node tools/check-inspector.mjs      # 详情面板布局与点击语义；封面列与批量缩略图（fixture 模式还测 inspect_sound 的标签）
 node tools/check-inspector-live.mjs # 对着真实文件：内嵌/sidecar 封面、512px 面板图、四个来源的标签、标签/封面点击
+node tools/check-edit-menu.mjs      # 版本号可点/更新高亮、文本框右键编辑菜单与真粘贴（假的更新响应走 __mioUpdate）
 node tools/check-stress.mjs         # 压力测试：仅在前后端数据结构/算法有破坏性改动时运行
 node tools/check-shipped.mjs [port] # 对着打包产物验版本/ASIO/设备/新控件（解压 zip 后起那个 exe 再跑）
 node tools/shot.mjs [out.png]       # 截图（给人看）
@@ -69,7 +70,7 @@ python tools/make-inspector-fixture.py C:\\Users\\Naimio\\AppData\\Local\\Temp\\
 
 They resolve `playwright-core` from `slip-sound/package.json` through `createRequire`, so they run from any directory — that module is not a dependency of this repo. See `docs/app.md`.
 
-The seven window-driving `check-*.mjs` assert on English copy and pin `mio:locale` to `en` before reloading — on a Chinese or Japanese machine they would otherwise fail on a missing locator rather than a broken feature. Column headers and menu items are also addressable by `data-sort-key` / `data-menu-id`, so a selector never depends on translated text. Copy coverage belongs to `check-i18n.mjs`; run `check-stress.mjs` only for destructive data-structure or algorithm changes.
+The window-driving `check-*.mjs` assert on English copy and pin `mio:locale` to `en` before reloading — on a Chinese or Japanese machine they would otherwise fail on a missing locator rather than a broken feature. Column headers and menu items are also addressable by `data-sort-key` / `data-menu-id`, so a selector never depends on translated text. Copy coverage belongs to `check-i18n.mjs`; run `check-stress.mjs` only for destructive data-structure or algorithm changes. **`check-edit-menu.mjs` 的更新高亮只能走 `window.__mioUpdate.fake()`**：`__TAURI_INTERNALS__.invoke` 是 `writable:false`，赋值静默失败，测试会误判成「点了没反应」；而发布当天的真实 API 必然返回 null，高亮分支没别的测法。
 
 - **`check-region.mjs` 会进入原生 OLE 拖拽循环，跑完 webview 不再响应 IPC**：它必须单独跑，之后要 `kill-app.sh` 再起窗口。详情见 `tools/README.md`。
 
@@ -116,6 +117,7 @@ The seven window-driving `check-*.mjs` assert on English copy and pin `mio:local
 - **新增 `<ix-*>` 元素要同步 `ui/vite.config.ts` 的 `IX_TAGS`。** 漏了会被 `trimIxChunks` 裁成 `data:text/javascript,`，CSP 拒绝后元素永不升级——症状是一整块空白区域，控制台只有一行 `Constructor for "ix-x#undefined" was not found`。
 - **Nothing user-facing is written as a literal string.** Every label goes through `t()`; the backend sends *kinds* (`EditKind`), never English prose for the renderer to display — a string born in Rust can never be translated. Category names, file names and sample rates are data and stay untranslated; `Uncategorized` is the one exception, because it is a schema sentinel rather than a classifier guess.
 - **No subtitles.** Nothing under a heading, a brand, a modal title or a settings group. 标题本身就是完整信息；副标题是不承载信息的一行小字，只会把版式撑高。文案层面同理：不要为标题补一句解释性的第二行。要解释就写进正文或 `helperText`，那不是 subtitle。
+- **原生右键菜单在启动时关掉（`lib.rs` 的 `setup`，WebView2 `SetAreDefaultContextMenusEnabled(false)`），所有右键都由 `ContextMenu.tsx` 画。** 新增的右键入口必须自己 `preventDefault()`，否则那处会变成「点了没反应」的死区。文本框的剪切/复制/粘贴在 `ui/src/editmenu.ts`：`composedPath()` 穿 shadow root 找 iX 内部的 `<input>`，粘贴走 `clipboard_read`——WebView2 不给 `navigator.clipboard.readText`，`execCommand('paste')` 也禁用。更新检查同理要安静：离线/限流/代理挡住 api.github.com 都返回 `Ok(None)`，不弹通知；点版本号是「再查一次」，有更新时才变成「安装」。
 - **Gapless decoding is mandatory, not an optimisation.** With `FormatOptions::enable_gapless` off, MP3 keeps 25.1ms of LAME encoder delay at the head; MP4/AAC keeps 1024 priming frames (23.2ms) because symphonia's isomp4 parses `elst` but never surfaces it. Both are the same order of magnitude as the entire device path, so a missing trim is felt as a late trigger.
 - **完整 UCS A 先在 CatID 层打分，再投影到 22 类。** native UCS 字段保留官方 CatID/category/subcategory；旧的 22 类字段由 CatID/词汇投影派生。不要恢复 curated 优先、UCS 仅兜底的旧两遍结构；证据筛选仍是硬要求。
 - **UCS 的同义词必须过证据筛，不能按看起来对不对收。** `tools/ucs-evidence.py` 量的是「文件名含该词、且本项目已有答案的文件里，答案与 UCS 映射一致率」。`trance`（曲风 vs MAGIC-SPELL）、`hybrid`（12,454 个文件/19 个包的包名）、`calendar`、`acid` 都是看起来合理、在库里全错的词。
@@ -137,6 +139,7 @@ The seven window-driving `check-*.mjs` assert on English copy and pin `mio:local
 | 多语言（语言信号 + `t()`，三语字典） | `ui/src/i18n.ts`、`ui/src/locales/` |
 | 图标资源（从 `@siemens/ix-icons` 复制，离线可用） | `ui/src/assets/icons/` |
 | 品牌标记（顶栏 `<img>`）与应用图标源（本机 `logo/`，已 gitignore；产物在 `crates/mio-app/icons/`） | `ui/src/assets/brand.svg`、`tools/make-app-icon.py` |
+| 安装包向导图、更新检查（GitHub API / WinHTTP）、文本框右键编辑菜单 | `crates/mio-app/icons/nsis/`、`crates/mio-app/src/update.rs`、`ui/src/update.ts`、`ui/src/editmenu.ts`、`crates/mio-app/src/clipboard.rs`、`tools/make-installer-art.py` |
 | 命令行验收工具（P1 / P2 的验收产物） | `crates/mio-cli/` |
 | 架构决策（后端选型、线程模型、技术栈、实施顺序） | `docs/architecture.md` |
 | 引擎模块细节 | `docs/engine.md` |

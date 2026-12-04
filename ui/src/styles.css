@@ -1502,6 +1502,40 @@ button.inspector-tag-value:hover {
 
 .status-version {
   flex: none;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--theme-default-border-radius);
+  background: none;
+  color: var(--theme-color-soft-text);
+  font: inherit;
+  cursor: default;
+}
+
+/* A click re-checks; the pointer is the only affordance the label has room for. */
+.status-version:hover:not(:disabled) {
+  background: var(--theme-color-ghost--hover);
+  color: var(--theme-color-std-text);
+  cursor: pointer;
+}
+
+/* An available update is the one thing in the status bar that is not ambient:
+   it is the only row that wants a click, so it gets the accent colour and a
+   weight the rest of the bar does not use. */
+.status-version.has-update {
+  color: var(--theme-color-primary);
+  font-weight: var(--theme-font-weight-bold);
+  cursor: pointer;
+}
+
+.status-version.has-update::before {
+  content: '●';
+  margin-right: 4px;
+  font-size: 0.75em;
+  vertical-align: middle;
+}
+
+.status-version:disabled {
+  cursor: default;
 }
 
 .metadata-progress {
