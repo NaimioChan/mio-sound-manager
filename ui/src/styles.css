@@ -601,6 +601,15 @@ button {
   justify-content: flex-end;
 }
 
+/* A column with no resize handle has no reason to reserve the handle's 12px:
+   the cover column's own label was being clipped to "Covc" by padding that
+   existed for a grip it does not have. `:has()` rather than `[draggable]`,
+   because every header loses `draggable` for the duration of a width drag and
+   the padding must not jump with it. */
+.head-cell:not(:has(.head-resize)) {
+  padding-right: 8px;
+}
+
 .head-cell:hover {
   color: var(--theme-color-std-text);
 }
@@ -965,7 +974,10 @@ button {
 
 .inspector-row {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr);
+  /* 74px clipped "SUBCATEGORY" to "SUBCATEGO…" in English at 100% zoom: the
+     label is uppercased with letter-spacing, so the longest key needs more room
+     than its character count suggests. */
+  grid-template-columns: 88px minmax(0, 1fr);
   align-items: baseline;
   gap: 8px;
   padding: 3px 0;

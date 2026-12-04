@@ -50,14 +50,18 @@ export const COLUMNS: Column[] = [
   { key: 'favorite', label: () => '★', defaultWidth: 32, minWidth: 32, pinned: true, resizable: false },
   // The cover column is fixed: it holds one 24px picture on a 28px row, and a
   // resized 36px track would either crop it or float it in a sea of empty. It can
-  // be hidden; that is the choice worth offering.
-  { key: 'cover', label: () => t('col.cover'), defaultWidth: 36, minWidth: 36, resizable: false },
+  // be hidden; that is the choice worth offering. 52px rather than the picture's
+  // 36: the header label is the word "Cover", and a 36px track clipped it to
+  // "Covc" at 100% zoom in English.
+  { key: 'cover', label: () => t('col.cover'), defaultWidth: 52, minWidth: 36, resizable: false },
   { key: 'filename', label: () => t('col.name'), defaultWidth: 236, minWidth: 120, resizable: true },
-  { key: 'category', label: () => t('col.category'), defaultWidth: 100, minWidth: 64, resizable: true },
+  { key: 'category', label: () => t('col.category'), defaultWidth: 132, minWidth: 64, resizable: true },
   { key: 'ucsCategory', label: () => t('col.ucsCategory'), defaultWidth: 92, minWidth: 56, resizable: true },
   { key: 'ucsSubcategory', label: () => t('col.ucsSubcategory'), defaultWidth: 104, minWidth: 64, resizable: true },
   { key: 'durationS', label: () => t('col.length'), defaultWidth: 74, minWidth: 56, numeric: true, resizable: true },
-  { key: 'channels', label: () => t('col.channels'), defaultWidth: 46, minWidth: 44, resizable: true },
+  // "Stereo" is the longest value this column ever shows, and 46px clipped it to
+  // "St…" — the one column whose content was unreadable at its default width.
+  { key: 'channels', label: () => t('col.channels'), defaultWidth: 64, minWidth: 44, resizable: true },
   { key: 'bpm', label: () => t('col.bpm'), defaultWidth: 52, minWidth: 44, numeric: true, resizable: true },
   { key: 'sampleRate', label: () => t('col.rate'), defaultWidth: 62, minWidth: 48, numeric: true, resizable: true },
   { key: 'filesize', label: () => t('col.size'), defaultWidth: 70, minWidth: 56, numeric: true, resizable: true },

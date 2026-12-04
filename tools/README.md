@@ -93,7 +93,24 @@ node tools/check-shipped.mjs [port] # 打包产物：版本、ASIO、设备、�
 node tools/check-stress.mjs [port] [--strict]  # 压力测试 + 搜索耗时（p50/p95）；仅数据/算法破坏性改动时跑
 node tools/shot.mjs [out.png]       # 截图
 node tools/shot-themes.mjs [dir]    # 每套主题一张截图
+node tools/shot-readme.mjs [out.png] [port]  # README 主图（要演示库，见下）
 ```
+
+**README 的界面图来自一个专门造的演示库，不是真实库。** 生成器在
+`tools/make-showcase-library.py`：51 个 WAV，覆盖 Drums / Foley / Impacts / Weapons / Nature /
+Ambience / UI / Bass / Synths / Keys，部分带内嵌封面、部分靠 sidecar，时长和采样率故意错开，
+还有两个带 BPM 的循环。音频是合成的（不是静音：静音会让波形面板变成一块空白，第一版截图就是
+这个问题）。生成后把 `session.json` 指过去，再用 `shot-readme.mjs` 截图——它会顺手固定
+1600×1000、英文、默认列宽/列序，并打开详情面板选中那个 124 BPM 循环。
+
+```bash
+python tools/make-showcase-library.py "D:\Sample Libraries\Mio Demo"
+./tools/run-app.sh --cdp 9223
+node tools/shot-readme.mjs docs/images/screenshot.png 9223
+```
+
+产物 `docs/images/screenshot.png` 提交进仓库（1280×800，量化到 256 色，约 140 KB），三份
+README 都指向它。**改截图前先跑一遍上面的生成器**，否则拍到的可能是本机 profile 里的旧列宽。
 
 **`check-inspector*` 需要一个有封面也有标签的小库**，自己造，不要拿真实库做开发性的 details pass：
 

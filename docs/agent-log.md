@@ -14,6 +14,26 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-04 09:20 · opencode · 演示库 + README 界面图，顺带修三处默认宽度裁字
+
+- 改（演示库）：新增 `tools/make-showcase-library.py`。51 个 WAV，覆盖 10 个分类，部分内嵌封面、
+  部分 sidecar，时长 0.18 s–30 s、采样率 44.1k/48k/96k 混排，两个带 BPM 的循环。
+  音频是合成信号不是静音——静音让波形面板变成空白，第一版截图就是这样。
+- 改（截图）：新增 `tools/shot-readme.mjs`。固定 1600×1000、英文、清掉本机 profile 的列宽/列序/
+  inspector 宽度，打开详情面板并选中 124 BPM 循环；产物 `docs/images/screenshot.png`
+  （1280×800、256 色、约 142 KB），三份 README 徽章下方都引用了它。
+- 改（截图暴露的三个默认值缺陷，都是 100% 缩放下英文被裁字）：
+  1. `columns.ts` 的 cover 列 36 → 52px（表头 "Cover" 被裁成 "Covc"）；
+  2. `columns.ts` 的 Ch 列 46 → 64px（"Stereo" 被裁成 "St…"，唯一内容不可读的列），
+     Category 100 → 132px（"Bass / Bass One Shots" 只剩 "Bass / Bass …"）；
+  3. `styles.css` 给没有 resize 手柄的表头去掉那 12px 右内边距（`:not(:has(.head-resize))`），
+     inspector 行标签列 74 → 88px（"SUBCATEGORY" 被裁成 "SUBCATEGO…"）。
+- 验证：`check-inspector`（fixture 模式，`http://localhost:1420`）、`check-tags`、`check-interactions`、
+  `check-favorite`、`check-layout`、`check-edit-menu`、`check-i18n` 全过。
+  `check-inspector` 对着实时窗口（9223）会在 UCS 那一项超时——那是它需要 fixture 模式才有的假
+  UCS 数据，不是回归（把改动 stash 掉同样失败）。
+- 遗留：`D:\Sample Libraries\Mio Demo` 是本机演示库，未提交（生成器在仓库里）。
+
 ## 2026-12-04 08:10 · opencode · 安装包品牌 + 关闭原生右键 + 0.3.3 更新检查
 
 - 改（安装包）：`bundle.windows.nsis` 加 `installerIcon` / `uninstallerIcon`（`icons/icon.ico`）、

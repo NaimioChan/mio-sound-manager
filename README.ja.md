@@ -16,6 +16,8 @@
 ![symphonia](https://img.shields.io/badge/symphonia-gray)
 ![WASAPI / ASIO](https://img.shields.io/badge/WASAPI%20%2F%20ASIO-gray)
 
+![Mio Sound Manager](docs/images/screenshot.png)
+
 ---
 
 ## 特徴
