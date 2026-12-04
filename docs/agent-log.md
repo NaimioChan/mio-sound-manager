@@ -24,7 +24,7 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
   `<input>`；粘贴走新命令 `clipboard_read`，因为 WebView2 不给 `navigator.clipboard.readText` 权限），
   `crates/mio-app/src/clipboard.rs` 用 Win32 实现读写。新 i18n 键 `editMenu.*`。
 - 改（更新检查）：新增 `crates/mio-app/src/update.rs`（WinHTTP 拉 `/releases/latest`，语义化版本比较，
-  下载 `_x64-setup.exe` 到 cache 并启动后 `app.exit(0)`）与 `ui/src/update.ts`（失败一律静默）。
+  下载 `_x64-setup.exe` 到 cache 并启动后 `app.exit(0)`；下载失败时打开 release 页兜底）与 `ui/src/update.ts`（失败一律静默）。
   `App.tsx` 启动静默查一次；右下角版本号从 `<span>` 变成按钮，有更新时加 `.has-update` 高亮，
   点击 = 无更新则重查、有更新则安装。`__mioUpdate.fake()` 是给 CDP 测试的假响应钩子
   （`__TAURI_INTERNALS__.invoke` 是 `writable:false`，改不了）。
@@ -36,6 +36,10 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
   新增 `tools/check-edit-menu.mjs` 13 项过（版本号可点/高亮、右键编辑菜单、真粘贴、字段外右键不弹）；
   `check-interactions` / `check-layout` / `check-favorite` / `check-i18n` 在装机版上全过。
   原生菜单确已消失：右键后 `FindWindow("#32768")` 为 0，页面里也没有 `.menu`。
+- 补记（同轮）：本机 `github.com` 与 release 资产走不通直连（`api.github.com` 可以），所以 `update.rs` 在
+  存在 `HTTPS_PROXY` 时显式走命名代理（WinHTTP 不读环境变量），下载失败则打开 release 页而不是留一个
+  卡住的「正在下载」。实测：`install_update` 通过 `http://localhost:7897` 下完 4.99 MB 的 0.3.2 安装包并启动
+  了安装程序；不带代理时同一调用返回错误并打开了页面。
 - 遗留：`check-shipped` 的 cover 列在本机会失败，原因同 0.3.2 条目——本机 `mio:column-hidden` 里藏着 `cover`，
   不是打包问题（临时移除后 21 项全过，随后已复原该 profile 值）。
 

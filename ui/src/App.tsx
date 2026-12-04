@@ -1895,10 +1895,12 @@ export function App() {
     const found = update()
     if (!found?.assetUrl || updateDownloading()) return
     setUpdateDownloading(found.version)
-    void api.installUpdate(found.assetUrl, found.assetName ?? 'mio-setup.exe').catch((e) => {
-      setUpdateDownloading('')
-      setNotice(t('status.updateFailed', { reason: String(e) }))
-    })
+    void api
+      .installUpdate(found.assetUrl, found.assetName ?? 'mio-setup.exe', found.pageUrl)
+      .catch((e) => {
+        setUpdateDownloading('')
+        setNotice(t('status.updateFailed', { reason: String(e) }))
+      })
   }
 
   /**

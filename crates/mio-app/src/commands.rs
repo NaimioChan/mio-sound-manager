@@ -1119,8 +1119,13 @@ pub async fn check_update() -> AppResult<Option<UpdateInfo>> {
 
 /// Download the new installer, start it, and quit so it can replace this exe.
 #[tauri::command]
-pub async fn install_update(app: tauri::AppHandle, url: String, name: String) -> AppResult<()> {
-    tauri::async_runtime::spawn_blocking(move || crate::update::install(&app, &url, &name))
+pub async fn install_update(
+    app: tauri::AppHandle,
+    url: String,
+    name: String,
+    page: String,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || crate::update::install(&app, &url, &name, &page))
         .await
         .map_err(|e| AppError::internal(format!("update task failed: {e}")))?
 }

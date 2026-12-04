@@ -525,9 +525,12 @@ export const api = {
 
   /**
    * Download the new installer, start it, and quit. Does not resolve in the
-   * normal case: the process exits so the installer can replace the exe.
+   * normal case: the process exits so the installer can replace the exe. When
+   * the download fails the backend opens `page` instead, so the click still
+   * lands somewhere useful.
    */
-  installUpdate: (url: string, name: string) => invoke<void>('install_update', { url, name })
+  installUpdate: (url: string, name: string, page: string) =>
+    invoke<void>('install_update', { url, name, page })
 }
 
 /**

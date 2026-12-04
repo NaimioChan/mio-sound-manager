@@ -27,13 +27,13 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tauri::Manager;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_PROXY, WINHTTP_PROXY_INFO, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::error::{AppError, AppResult};
 
@@ -75,8 +75,19 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// One HTTP GET, whole body in memory. Used for the release JSON.
+/// One HTTP GET, whole body in memory. Used for the release JSON and the asset.
+///
+/// `WinHttpOpen` with `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` picks up the WinHTTP
+/// machine proxy, which on a stock Windows box is "direct". A user behind a local
+/// proxy client (Clash, v2ray, …) usually sets `HTTPS_PROXY` in the environment
+/// instead — that is the only place the setting exists for a GUI app — and
+/// WinHTTP ignores it. So the env var is honoured explicitly, and only when it is
+/// present: a machine with no proxy keeps the automatic path.
 fn get(url_host: &str, path: &str, accept: &str) -> AppResult<Vec<u8>> {
+    let proxy = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .ok()
+        .filter(|value| !value.trim().is_empty());
     unsafe {
         let agent = wide(AGENT);
         let host = wide(url_host);
@@ -88,10 +99,26 @@ fn get(url_host: &str, path: &str, accept: &str) -> AppResult<Vec<u8>> {
         .encode_utf16()
         .collect();
 
+        let (access_type, proxy_wide) = match &proxy {
+            Some(proxy) => {
+                // WinHTTP wants `host:port`, without the scheme.
+                let bare = proxy
+                    .trim()
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .trim_end_matches('/')
+                    .to_string();
+                (WINHTTP_ACCESS_TYPE_NAMED_PROXY, Some(wide(&bare)))
+            }
+            None => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None),
+        };
+
         let session = WinHttpOpen(
             PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
+            access_type,
+            proxy_wide
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             PCWSTR::null(),
             0,
         );
@@ -101,6 +128,21 @@ fn get(url_host: &str, path: &str, accept: &str) -> AppResult<Vec<u8>> {
         // Drop the session on every path below. A leaked session handle is not
         // fatal, but a check that runs on every launch would leak one per start.
         let _session = Handle(session);
+
+        // `WinHttpOpen` alone is not enough for a named proxy: the access type
+        // is what the connection uses, and this confirms it for the session.
+        if let Some(proxy) = &proxy_wide {
+            let info = WINHTTP_PROXY_INFO {
+                dwAccessType: WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                lpszProxy: PWSTR(proxy.as_ptr() as *mut u16),
+                lpszProxyBypass: PWSTR::null(),
+            };
+            let bytes = std::slice::from_raw_parts(
+                &info as *const WINHTTP_PROXY_INFO as *const u8,
+                size_of::<WINHTTP_PROXY_INFO>(),
+            );
+            WinHttpSetOption(Some(session as *const _), WINHTTP_OPTION_PROXY, Some(bytes))?;
+        }
 
         // Short enough that a hanging network never keeps the silent startup
         // check alive; the check is not on any critical path.
@@ -268,10 +310,40 @@ fn download_path(app: &tauri::AppHandle, asset_name: &str) -> AppResult<PathBuf>
     Ok(dir.join(safe))
 }
 
-/// Download `asset_url` and start it. Never returns: the process exits so the
-/// installer can replace the executable it was started from.
-pub fn install(app: &tauri::AppHandle, asset_url: &str, asset_name: &str) -> AppResult<()> {
+/// Download `asset_url` and start it.
+///
+/// When the download fails — a proxy that only allows the API host, a firewall
+/// that blocks the asset CDN — the release page is opened in the browser instead,
+/// so a click on the version label is never a dead end. Returns an error either
+/// way so the renderer can stop showing "downloading"; on success the process
+/// exits and nothing is observed.
+pub fn install(
+    app: &tauri::AppHandle,
+    asset_url: &str,
+    asset_name: &str,
+    page_url: &str,
+) -> AppResult<()> {
     let path = download_path(app, asset_name)?;
+    let downloaded = download(asset_url, &path);
+    match downloaded {
+        Ok(()) => {}
+        Err(e) => {
+            log::warn!("update download failed, opening the release page: {e}");
+            open_page(app, page_url);
+            return Err(AppError::internal(format!("{e}; opened the release page")));
+        }
+    }
+
+    std::process::Command::new(&path)
+        .spawn()
+        .map_err(|e| AppError::internal(format!("could not start {}: {e}", path.display())))?;
+
+    // The window goes away after the command returns; the installer takes over.
+    app.exit(0);
+    Ok(())
+}
+
+fn download(asset_url: &str, path: &std::path::Path) -> AppResult<()> {
     let url = asset_url
         .strip_prefix("https://")
         .ok_or_else(|| AppError::internal("the update asset is not an https URL"))?;
@@ -288,19 +360,18 @@ pub fn install(app: &tauri::AppHandle, asset_url: &str, asset_name: &str) -> App
             bytes.len()
         )));
     }
-    let mut file = std::fs::File::create(&path)
+    let mut file = std::fs::File::create(path)
         .map_err(|e| AppError::internal(format!("could not write {}: {e}", path.display())))?;
     file.write_all(&bytes)
         .map_err(|e| AppError::internal(format!("could not write {}: {e}", path.display())))?;
-    drop(file);
-
-    std::process::Command::new(&path)
-        .spawn()
-        .map_err(|e| AppError::internal(format!("could not start {}: {e}", path.display())))?;
-
-    // The window goes away after the command returns; the installer takes over.
-    app.exit(0);
     Ok(())
+}
+
+fn open_page(app: &tauri::AppHandle, page_url: &str) {
+    use tauri_plugin_opener::OpenerExt;
+    if let Err(e) = app.opener().open_url(page_url, None::<&str>) {
+        log::warn!("could not open {page_url}: {e}");
+    }
 }
 
 #[cfg(test)]
