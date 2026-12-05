@@ -210,7 +210,7 @@ rebuild，否则查询用的列和索引描述的列不是同一个东西，升�
 
 **`ucs_cat_id` 单独建索引。** 它是 UCS 侧栏的第三级筛选（`s.ucs_cat_id IN (…)`），也是分类对话框里每个 CatID 计数的 `GROUP BY` 键。没有索引时两者都是全表扫描：参考库上 CatID 过滤一页 5.9 s、计数 447 ms，而计数就挂在星标点击的刷新路径上。索引之后是 0.4 ms 与 0.1 ms。它在 `migrate()` 里建一次，并成对出现在 `begin_bulk` 的 DROP 与 `end_bulk` 的 CREATE 列表里——漏了任何一边，批量装载后它就没了或者装载时白维护。
 
-**批量装载与逐行维护的取舍。** 三个 FTS 触发器加七个二级索引，逐行维护对单条编辑是对的，对 28 万行的装载是错的：实测写入阶段 16.9s，其中大部分是索引维护。`begin_bulk` / `end_bulk` 在批量装载时卸掉它们，结束时一次重建，写入降到 6–7s。`meta.fts_dirty` 记录中间状态，进程在中间死掉时下次 `open` 会补齐。
+**批量装载与逐行维护的取舍。** 三个 FTS 触发器加七个二级索引，逐行维护对单条编辑是对的，对 28 万行的装载是错的：实测写入阶段 16.9s，其中大部分是索引维护。`begin_bulk` / `end_bulk` 在批量装载时卸掉它们，结束时一次重建，写入降到 6–7s。**22 个复合排序索引同理、而且是极端情形**：逐行维护它们要 29s（占 37s 写入），卸掉重建是 3.5s / 200k 合成库、24s / 289k 参考库，所以它们也进同一对 DROP / CREATE 列表（见「搜索的分页形状」）。`meta.fts_dirty` 记录中间状态，进程在中间死掉时下次 `open` 会补齐。
 
 **`bpm` 来自名字与路径，升级时回填。** 取值分四层，先命中先赢：文件名里的 `bpm` 标记（`128BPM`、`174 bpm`、`BPM120`，以及 `126-5 BPM` / `BPM_138.4` 这两种一位小数写法）→ 文件名里的 Splice 约定 `(90, Em)`（括号里必须是一个 tempo 加一个**调名**，`(69, Atonal)` / `(69, C to Fm)` 不算）→ 祖先文件夹名里的同样标记，就近取，**命名区间的段跳过**（`83-98 BPM` 说的是这个包覆盖的范围，不是其中某个文件的速度）→ 循环类文件名里的裸数字。
 
@@ -254,12 +254,49 @@ FROM sounds_fts …) AND …`，让 SQLite 选过滤条件能用的索引。1M �
 `WALK_MAX_SCAN_ROWS = 200_000`。**第二个不是可选项**：命中率单独不够，同样 2% 命中率、offset 20000
 时走查要扫 98 万行（660 ms）而排序只要 290 ms，只有「命中率够高且这一页不用走太远」才走走查。
 
-**`INDEXED BY idx_filename` 是硬约束，不是提示。** 不加时 SQLite 一律选 rowid 回表 + temp sort
-（`IN` 写法 3917 ms、JOIN 写法 4415 ms），加了才是 1187 ms，`ANALYZE` 不改变这个选择。代价是索引
-不存在时**直接报错**而不是退化成慢查询，所以 `open` 时读一次 `sqlite_master` 记进
-`IndexDb::filename_index`（另一个连接 drop 掉索引这件事已经坑过 `summary`）。只有
-`SortColumn::Filename` 走走查：`idx_filename` 是唯一能消除 temp sort 的排序列，而且它不在
-`begin_bulk` 的 DROP 列表里；其它排序列实测更差（`bpm` 55 s、`category` 11 s）。
+**`INDEXED BY idx_filename` 是硬约束，不是提示——但只对文件名排序。** 不加时 SQLite 一律选
+rowid 回表 + temp sort（`IN` 写法 3917 ms、JOIN 写法 4415 ms），加了才是 1187 ms，`ANALYZE`
+不改变这个选择。代价是索引不存在时**直接报错**而不是退化成慢查询，所以 `open` 时读一次
+`sqlite_master` 记进 `IndexDb::filename_index`（另一个连接 drop 掉索引这件事已经坑过 `summary`）。
+
+**其它排序列改用「命中集 JOIN sounds + 每列复合索引」（schema 6）。** 这是一条真实用户报的
+「未响应」：宽命中集按 Length / BPM / Size 等列排序、把滚动条拖到列表中后段时窗口卡很多秒。
+根因是 `build_hit_set_sql` 对**任何**排序列都钉 `INDEXED BY idx_filename`——名字索引服务不了别的
+排序键，于是 SQLite 沿名字索引扫候选、逐行回表、把命中行塞进 temp B-tree 再排序，最后才取
+`LIMIT/OFFSET`，深 `OFFSET` 是在排序里付的。289k 参考库（`s` 命中全部 288,955 行，独立只读连接）：
+
+| 排序列 | 旧形状 offset 144,477 | 新形状 |
+| --- | --- | --- |
+| duration | 15.1 s | 0.07 s |
+| filesize | 23.3 s | 0.06 s |
+| bpm | 4.3 s | 0.04 s |
+| ucs_category | 6.8 s | 0.04 s |
+| description | 10.6 s | 0.04 s |
+
+窗口内一次真实拖动（`s` + duration，滚到一半）**5.9 s** 才画出真实行；`check-stress.mjs` 的
+`ui - sort+drag` 现在 **159 ms**。修法两件一起上：
+
+1. **命中集 JOIN 而不是 `IN`**：`SELECT … FROM temp._search_hits h JOIN sounds s ON s.id = h.id
+   ORDER BY <sort> LIMIT n OFFSET m`。`IN (temp)` 形状下优化器坚持 rowid 回表 + temp sort，即使
+   表上已有 `idx_duration`；JOIN 才让它走排序索引。
+2. **每列每方向一个复合索引**：`CREATE INDEX idx_sort_<col>_<dir> ON sounds(<col> [COLLATE NOCASE]
+   <dir>, filename COLLATE NOCASE ASC)`。filename 尾巴是每种排序的 tiebreak，必须进索引，否则
+   ORDER BY 还是要 temp sort。**只有「先取 id 再回表」不够**：那个形状的 id 排序仍走 temp B-tree，
+   289k 中段只从 15 s 降到 2 s；索引服务排序才是 0.07 s。
+
+**`NULLS LAST` 不能写进索引定义。** 这个 SQLite（libsqlite3-sys 0.35 / 3.50）直接报
+`unsupported use of NULLS LAST`；但查询里的 `... ASC NULLS LAST` 仍会用纯升序索引——它正向扫、
+扫到 NULL 前停。所以索引只存列自己的方向，`NULLS LAST` 在读取时兑现；22 个「列 × 方向」组合逐一
+验证过返回行与不加索引的全排序完全相同（`a_sorted_hit_set_page_is_served_by_its_composite_index`）。
+
+**JOIN 故意不加 `INDEXED BY`。** 排序索引会被 `begin_bulk` 在索引器连接上 DROP，而指向不存在索引的
+hint 是硬错误（`summary` 踩过）。不加 hint，重建中的库退化成 planner 的 temp sort（慢但正确），
+而不是整页失败。
+
+**22 个索引不进 `open_fast` 的首帧路径。** 289k 库建它们要 24 s；全量扫描时逐行维护它们要 29 s
+（占 37 s 写入），所以 `begin_bulk` 把它们一起 DROP、`end_bulk` 一次重建（3.5 s / 200k 合成库、
+24 s / 289k 参考库）。首次打开旧库时由后台 index pass 的 `prepare_metadata_pass` 建一次，
+`meta.sort_index_rule` 记录是否已建；`open_fast` 只看这个 key，不阻塞首帧。
 
 **宽命中集物化一次，喂计数和翻页。** 宽前缀的计数和翻页各自都要付一次完整 FTS 扫描——
 `s` 的翻页即使 `LIMIT 1` 也要 1.5 s，因为 SQLite 对 `MATCH` 是整块物化的。所以计数把 id 写进
@@ -283,8 +320,9 @@ tiebreak 时返回的并列行顺序不同——实测 `s` 首屏是两套不同
 
 被否决的备选（附实测，避免重复试）：临时表物化命中集再 join（比走查差 2–4 倍）；`IN (subquery)`
 不加 `INDEXED BY`（优化器仍选 rowid 回表）；`CROSS JOIN` 强制顺序（`s` 519 秒）；`INDEXED BY` +
-相关子查询 `EXISTS`（`kick` 76 秒）；非 filename 排序列也走索引（索引顺序与 ORDER BY 不匹配，
-temp sort 更贵）；`ANALYZE`（该库没有 `sqlite_stat1`，且不是瓶颈）。
+相关子查询 `EXISTS`（`kick` 76 秒）；**非 filename 排序也硬走 `idx_filename`（就是这条缺陷本身）**；
+「先取 id 再回表」而不加复合索引（id 排序仍 temp sort，289k 中段 15 s → 2 s，不是 0.07 s）；
+`ANALYZE`（该库没有 `sqlite_stat1`，且不是瓶颈）。
 
 `s` 剩下的 1.8 秒是 FTS 扫描本身的成本：`COUNT(*)` 在 96 万命中上就要 1.9 秒。再降只能改索引
 结构（例如给 FTS 预先分桶），不在当前范围。

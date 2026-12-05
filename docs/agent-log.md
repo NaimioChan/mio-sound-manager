@@ -14,6 +14,68 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-05 17:40 · opencode · 修宽命中集在非 filename 排序下的深 offset 卡死（schema 6）
+
+- 因：`docs/plan.md` #1。用户实际遇到的「未响应」——宽命中集按 Length / BPM / Size 等列排序、
+  拖到列表中后段时窗口卡很多秒、表格只剩骨架屏。`build_hit_set_sql` 对**任何**排序列都钉
+  `INDEXED BY idx_filename`，名字索引服务不了别的排序键，于是沿名字索引扫候选 → 逐行回表 →
+  temp B-tree 排序 → 才取 `LIMIT/OFFSET`，深 `OFFSET` 在排序里付。289k 参考库独立只读连接实测
+  （`s` 命中全部 288,955 行）：duration 中段 15.1 s、尾部 21.8 s，filesize 中段 23.3 s，
+  description 中段 10.6 s；窗口内一次真实拖动 5.9 s。
+- 改（`crates/mio-index/src/db.rs`）：
+  1. `build_hit_set_sql` 分两形状——filename 仍走 `INDEXED BY idx_filename`（那条路径靠它免 temp
+     sort，未动）；其它列改成 `temp._search_hits h JOIN sounds s ON s.id = h.id` + `ORDER BY`，
+     **故意不加 `INDEXED BY`**（索引被 `begin_bulk` DROP 时 hint 是硬错误，会整页失败）。
+  2. schema 6：11 个可排序列 × 升降两向 = 22 个复合索引 `idx_sort_<col>_<dir>`
+     `(col [COLLATE NOCASE] DIR, filename COLLATE NOCASE ASC)`。filename 尾巴是每种排序的 tiebreak，
+     不进索引就还是 temp sort。`NULLS LAST` 这个 SQLite 版本不能写进索引定义，但纯升序索引仍服务
+     `... ASC NULLS LAST`（正向扫、NULL 前停），22 组逐一验证行与无索引全排序完全相同。
+  3. 22 个索引不进 `open_fast` 首帧：`ensure_sort_indexes` 由 `open`（CLI/测试）与后台 index pass 的
+     `prepare_metadata_pass` 调用，`meta.sort_index_rule` 记录是否已建。`begin_bulk` 一起 DROP、
+     `end_bulk` 一次重建（逐行维护 29s / 37s 写入 → 卸掉重建 3.5s / 200k、24s / 289k）。
+- 实测（289k 参考库副本，走真实 Rust 代码路径 `IndexDb::open` + `search`）：22 个「列 × 方向」在
+  offset 0 / 中段 / 尾部全部命中 `idx_sort_*`、无 temp B-tree、行与旧形状逐行相等；中段从
+  10.6 s（description）降到 0.04 s，普遍 6–243 倍。`open` 建 22 索引 24 s（一次性）。
+- 验证：`cargo test --release --workspace` 276 项全过（mio-index 165，新增
+  `a_sorted_hit_set_page_is_served_by_its_composite_index` 覆盖 11 列 × 2 向的「计划走索引 + 行等
+  直接页」；`cover_filter_and_sort_use_the_index_and_group_by_hash` 改断言走 `idx_sort_cover_hash_ASC`）。
+  `(cd ui && npm run build)` 通过；`node tools/check-stress.mjs 9223` 全绿无 SLOW、`--strict` 退出码 0
+  （`ui - sort+drag` 144,458 行 **159 ms**，预算 573 ms；4 并发拖动页 333 ms，预算 2293 ms；
+  11 个排序列各翻一页全过；两页 200 拼接 = 一页 400）。`check-scroll-deep`（288,955 行，5 次深跳
+  120–229 ms）、`check-interactions`、`check-layout`、`check-tags`、`check-favorite`、`check-i18n`
+  （291×3）在真实窗口全过。
+- 文档：`docs/index.md`「搜索的分页形状」补新形状、`NULLS LAST` 限制、JOIN 不加 hint 的理由、
+  22 索引的构建成本与归属；`tools/check-stress.mjs` 头部注释把缺陷 #3 改为「已修，`--strict` 是回归闸门」。
+- 遗留：真实库 `D:\Users\Naimio\Documents\SoundLibrary` 已被这次启动的 schema 6 迁移写入（加了 22 个
+  索引，24 s；incremental pass 288,955 seen / **0 probed / 0 written / 0 pruned**，行数据未动）。
+  迁移前在 `C:\Users\Naimio\AppData\Local\Temp\opencode\mio-plan-bench\` 留过一份完整备份，验证通过后
+  已随临时目录删除；迁移路径本身另在 `clean.db` 副本上单独验过（`open_fast` 0 s 不建索引、
+  `prepare_metadata_pass` 建满 22 个、深排序页 15 s → 0.37 s 冷）。`check-shipped` 未重跑（未打安装包）。
+
+## 2026-12-05 00:55 · opencode · 压力测试补「自定义排序 + 宽命中 + 深滚动」，定位到第三条分页形状缺陷
+
+- 问题：用户实际使用中「按非 filename 列排序 + 大命中数搜索 + 拖到列表中后段」窗口卡住。
+  原有的 `check-stress.mjs` 只覆盖默认 filename 排序下的首屏/深 offset，`check-scroll-deep.mjs`
+  只覆盖未筛选的深滚动——**这条路径此前没有任何测试**。
+- 根因（`crates/mio-index/src/db.rs` 的 `build_hit_set_sql`）：宽命中集走 `temp._search_hits`，
+  但翻页语句对**任何**排序列都钉 `INDEXED BY idx_filename`。非 filename 排序因此变成
+  「沿名字索引扫候选 → 逐行回表 → temp B-tree 排序 → 取 LIMIT/OFFSET」，深 OFFSET 在排序里付。
+  289k 参考库、`s`（288,955 命中），独立只读连接实测：duration 排序 offset 0 为 0.97 s，
+  offset 144,477 为 15.1 s，尾部 21.8 s；filesize 中段 23.3 s。同一查询在窗口里（WAL 长连接、
+  热缓存）是 5.9 s——比值一致，绝对值随缓存浮动。
+- 改（测试）：`tools/check-stress.mjs` 新增
+  1. `sortCases`：`loop` × duration（head/mid/tail 三个 offset）、bpm/filesize（中段），全部走真实 IPC；
+  2. `ui - 4 concurrent drag pages`：并发四个分段请求，覆盖 `Arc<Mutex<IndexDb>>` 串行化后的总等待；
+  3. 排序分页正确性：两页 200 行拼接必须逐行等于一页 400 行（防形状悄悄丢/重行）；
+  4. 11 个排序列各打一页，防 `SORT_WIRE` 漂移；
+  5. 端到端 `ui - sort+drag`：点 Length 表头 → 搜 `s` → 滚到一半 → 20 s 内必须出真实行，
+     之后表头点击仍要有响应。失败路径包在 try/finally 里，不会把后续 audition 段带脏。
+- 验证：真实 288,955 行库（`D:\Users\Naimio\Documents\SoundLibrary`）跑 `node tools/check-stress.mjs 9223`，
+  所有正确性断言过；新增的 5 条延迟用例按设计报 SLOW（预算按修好后该在的位置定，不按现状定）。
+  既有用例仍全绿。
+- 遗留（未修）：宽命中集非 filename 排序的深 offset 翻页还是坏形状，修法与实测已写进
+  `docs/plan.md`（本地，gitignore）。修的时候先跑这组用例，`--strict` 会把它们变成失败。
+
 ## 2026-12-04 09:20 · opencode · 演示库 + README 界面图，顺带修三处默认宽度裁字
 
 - 改（演示库）：新增 `tools/make-showcase-library.py`。51 个 WAV，覆盖 10 个分类，部分内嵌封面、

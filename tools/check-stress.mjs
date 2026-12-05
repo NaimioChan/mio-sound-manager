@@ -17,10 +17,10 @@
 // fail a 19-file fixture and pass a 1M-row library. They are **not** calibrated
 // on today's numbers: a budget set at the current cost can only ever pass, which
 // is how the 1M regression stayed invisible. Each broad-prefix budget is set
-// where the query should land once the two defects below are fixed, so this
-// script reports SLOW on an unfixed build by design.
+// where the query should land once the defects below are fixed, so this script
+// reports SLOW on an unfixed build by design.
 //
-// The two defects it is watching for, measured on a 1,006,569-row library:
+// The three defects it is watching for, measured on a 1,006,569-row library:
 //
 //   1. `count_search_mode` joins `sounds` only to count rows, and the FTS scan
 //      already yields every rowid. `wav` counts in 18.0 s with the join, 0.22 s
@@ -28,6 +28,19 @@
 //   2. `build_search_sql_for` orders the page by `s.filename`, so SQLite
 //      materialises every hit id and sorts it through a temp B-tree to return
 //      500. `s` pages in 2.9 s that way, 1.2 s when the ORDER BY is dropped.
+//   3. The hit-set page (`build_hit_set_sql`) pinned `INDEXED BY idx_filename`
+//      whatever the sort column was, so a wide hit set sorted by anything else
+//      walked the name index and then temp-sorted the candidates. The cost grew
+//      with the offset, which was the reported hang: on the 289k reference
+//      library, `s` sorted by duration cost 0.97 s at offset 0 and 15 s at
+//      offset 144,477 (21.8 s at the tail). Fixed by joining the hit set to
+//      `sounds` and giving every sortable column a composite sort index; the
+//      same page is now ~0.07 s and the `ui - sort+drag` case paints in ~160 ms.
+//      These cases now pass, and `--strict` is the gate that keeps them fixed.
+//
+// The sorted/deep-offset cases below were added while the defect was live and
+// are now the regression gate for the fix: they pass on the composite-index
+// shape and `--strict` turns any regression into a failure.
 import { createRequire } from 'node:module'
 
 const require = createRequire('C:/Users/Naimio/projects/slip-sound/package.json')
@@ -143,6 +156,33 @@ const measure = (command, request, runs = 5) =>
     },
     [command, request, runs]
   )
+/**
+ * One page call per run, with the offset it was sent at.
+ *
+ * A sort + deep offset is a single sample that the table pays on a scrollbar
+ * drag, so `measure` would only time the same offset repeatedly and hide the
+ * shape of the curve. Five offsets across the hit set show whether the cost
+ * grows with the offset — which is what a walk over a foreign sort index does.
+ */
+const measureOffsets = (request, offsets, runs = 2) =>
+  page.evaluate(
+    async ([payload, offsets, count]) => {
+      const out = []
+      for (const offset of offsets) {
+        const call = () => window.__TAURI_INTERNALS__.invoke('search', { request: { ...payload, offset } })
+        await call()
+        const samples = []
+        for (let i = 0; i < count; i++) {
+          const started = performance.now()
+          await call()
+          samples.push(performance.now() - started)
+        }
+        out.push({ offset, samples })
+      }
+      return out
+    },
+    [request, offsets, runs]
+  )
 
 // A budget that grows with the library: a fixed millisecond number would be
 // meaningless on both a 19-file fixture and a 1M-row index.
@@ -227,6 +267,154 @@ const pageCases = [
 for (const entry of pageCases) {
   const samples = await measure('search', { request: entry.request })
   reportLatency(entry.label, stats(samples), budgetFor(entry.per100k, entry.floor))
+}
+
+// ---------------------------------------------------------------------------
+// A broad search, a user-chosen sort, and a scrollbar drag into the middle of
+// the list.
+//
+// This is the reported freeze. The broad hit set is what takes the temp-table
+// route (`build_paged_sql`), and that route's page is
+// `sounds s INDEXED BY idx_filename ... ORDER BY <sort>`. `idx_filename` cannot
+// serve a sort by any other column, so the statement walks the name index and
+// temp-sorts every candidate it touches — and a deep `OFFSET` is paid inside
+// that sort, not after it. On the 289k reference library with `s` (all rows
+// match) sorted by duration, offset 0 costs ~1 s and offset 144,477 costs
+// ~15 s; the same page read as ids first and joined back costs ~2.4 s.
+//
+// The offsets are a fixed set rather than a curve: the table fetches 500-row
+// segments, so a drag lands on `n * 500`. Fractions of the hit count keep the
+// case meaningful on a small fixture too, where the last offset would otherwise
+// be past the end of the result set.
+// ---------------------------------------------------------------------------
+const sortCases = [
+  { label: 'broad sort - duration', sortBy: 'duration', full: true },
+  { label: 'broad sort - bpm', sortBy: 'bpm', full: false },
+  { label: 'broad sort - filesize', sortBy: 'filesize', full: false }
+]
+// Every sort column the table can send, so a new column cannot quietly take a
+// shape no case covers. `filename` is excluded: it is the one sort that the walk
+// can serve, and the first-page cases above already cover it.
+const sortedColumns = [
+  'favorite',
+  'category',
+  'ucs_category',
+  'ucs_subcategory',
+  'duration',
+  'bpm',
+  'channels',
+  'sample_rate',
+  'filesize',
+  'description',
+  'cover'
+]
+const broadHits = Math.max(counts.loop ?? 0, counts.kick ?? 0)
+// Three points on the curve, not five: the head, the middle and the tail are the
+// ones a scrollbar drag passes through, and each one costs a real page on the
+// unfixed shape. `bpm` and `filesize` are sampled at the middle only — they are
+// there to prove the defect is about "any sort that is not filename", not about
+// one column, and a full curve each would make a broken build take minutes to
+// report what one offset already shows.
+const deepOffsets = [0, 0.5, 0.95].map((fraction) =>
+  Math.max(0, Math.min(Math.round(broadHits * fraction), Math.max(0, broadHits - 500)))
+)
+for (const entry of sortCases) {
+  const offsets = entry.full ? deepOffsets : [deepOffsets[1]]
+  const rowsByOffset = await measureOffsets(
+    pageRequest('loop', { sortBy: entry.sortBy, sortDir: 'asc' }),
+    offsets,
+    1
+  )
+  const worst = rowsByOffset.reduce(
+    (acc, sample) => {
+      const s = stats(sample.samples)
+      return s.p95 > acc.s.p95 ? { offset: sample.offset, s } : acc
+    },
+    { offset: offsets[0], s: stats(rowsByOffset[0].samples) }
+  )
+  // The budget is set where the page should land once the sort is served by an
+  // index instead of a temp B-tree: the reference library's `loop` sorted by
+  // duration costs 0.3 s at the tail that way, and a 1M library is ~3.5x the
+  // rows. It is deliberately not set at today's 4 s.
+  reportLatency(
+    `${entry.label} @ ${worst.offset.toLocaleString()}`,
+    worst.s,
+    budgetFor(60, 400)
+  )
+}
+
+// What a scrollbar drag actually does: several viewport fetches in flight at
+// once, all against the same `Arc<Mutex<IndexDb>>`. They serialise, so four
+// multi-second pages are not "a slow page", they are a table that stays on its
+// skeletons for the whole sum — the reported "stuck" window. This measures the
+// burst as one number, which is the number the user feels.
+{
+  const offsets = [0.2, 0.4, 0.6, 0.8].map((fraction) =>
+    Math.max(0, Math.round(broadHits * fraction))
+  )
+  const burst = await page.evaluate(
+    async ([request, offsets]) => {
+      const started = performance.now()
+      await Promise.all(
+        offsets.map((offset) =>
+          window.__TAURI_INTERNALS__.invoke('search', { request: { ...request, offset } })
+        )
+      )
+      return performance.now() - started
+    },
+    [pageRequest('loop', { sortBy: 'duration', sortDir: 'asc' }), offsets]
+  )
+  reportLatency(
+    'ui - 4 concurrent drag pages',
+    { min: burst, p50: burst, p95: burst, max: burst },
+    // Four pages, each allowed the single-page budget. A serialised burst of the
+    // unfixed shape is ~4x this by construction.
+    budgetFor(60, 400) * 4
+  )
+}
+
+// Correctness of the same path: a sorted broad page must be a prefix of the
+// sorted hit set, in order, with no duplicates. A shape that silently drops or
+// repeats rows at a deep offset would pass every timing check above.
+{
+  const order = pageRequest('loop', { sortBy: 'duration', sortDir: 'desc', limit: 200 })
+  const at = (offset) =>
+    invoke('search', { request: { ...order, offset } }).then((rows) =>
+      rows.map((row) => row.path)
+    )
+  const first = await at(0)
+  const second = await at(200)
+  const page = [...first, ...second]
+  check(new Set(page).size === page.length, 'sorted broad pages do not overlap')
+  // The same rows, in the same order, as one 400-row page. Two 200-row pages
+  // must concatenate to exactly what one 400-row page returns.
+  const whole = await invoke('search', { request: { ...order, limit: 400 } })
+  const wholePaths = whole.map((row) => row.path)
+  check(
+    page.length === wholePaths.length && page.every((path, i) => path === wholePaths[i]),
+    'sorted broad pages concatenate to one page',
+    `${page.length} / ${wholePaths.length}`
+  )
+}
+
+// Every sort column the table can send must still be accepted by the index: a
+// wire name that drifted (`durationS` instead of `duration`) fails the search
+// outright, and the failure is sticky because the bad sort stays in every later
+// request. One page per column at offset 0 — the wide-hit-set route is taken for
+// any sort on a broad query, so this does not need a deep offset to exercise it.
+for (const sortBy of sortedColumns) {
+  let detail = ''
+  let ok = true
+  try {
+    const rows = await invoke('search', {
+      request: pageRequest('loop', { sortBy, limit: 50 })
+    })
+    detail = `${rows.length} rows`
+  } catch (error) {
+    ok = false
+    detail = String(error).slice(0, 120)
+  }
+  check(ok, `sort column "${sortBy}" pages`, detail)
 }
 
 // The number a user actually feels: commit a term, and time until the table has
@@ -331,6 +519,92 @@ const scrolling = await timed(async () => {
 })
 check((await page.locator('.table-body .row:not(.skeleton)').count()) >= 5, 'rapid scroll repaints a populated viewport', '', scrolling.ms)
 check((await rowCount()) < 100, 'virtualized DOM remains bounded during scroll')
+
+// ---------------------------------------------------------------------------
+// The reported freeze, end to end: a user-chosen sort, a broad search, and a
+// scrollbar drag into the middle of the list.
+//
+// The latency cases above measure `search` directly. This one goes through the
+// table so it also covers what the window does with a slow page: the header
+// click has to commit, the deep jump has to land on real rows, and the window
+// has to keep answering IPC while it happens. A shape that blocks the command
+// thread shows up here as a viewport stuck on skeletons past the deadline.
+// ---------------------------------------------------------------------------
+const sortedJumpTarget = async () => {
+  const matches = await matching()
+  return Math.max(0, Math.round(matches * 0.5) - 20)
+}
+let sortedScrollMs = null
+let sortedScrollError = ''
+let sortedJump = 0
+let repainted = false
+try {
+  await page.locator('.head-cell[data-sort-key="durationS"]').click()
+  await waitSettled()
+  await addTerm('s')
+  await waitSettled()
+  await waitPainted()
+  sortedJump = await sortedJumpTarget()
+  const sortedScroll = await timed(async () => {
+    await page.evaluate((target) => {
+      const body = document.querySelector('.table-body')
+      body.scrollTop = target * 28
+      body.dispatchEvent(new Event('scroll'))
+    }, sortedJump)
+    await page.waitForFunction(
+      (target) =>
+        [...document.querySelectorAll('.table-body .row:not(.skeleton)')].some(
+          (row) => Math.abs(Number(row.dataset.index) - target) < 40
+        ),
+      sortedJump,
+  // The deadline is the point of the check: the reference library measures
+  // ~5.9 s for this drag, and the unfixed shape grows with the offset, so a
+  // deadline that lets the broken shape pass would prove nothing. The budget
+  // below is where an index-served sort lands.
+  { timeout: 20_000 }
+    )
+  })
+  sortedScrollMs = sortedScroll.ms
+  repainted = true
+} catch (error) {
+  // `check` below reports the failure; this only keeps the detail, since the
+  // message from a 20 s wait is "Timeout 20000ms exceeded" and the reason is the
+  // shape, not the deadline.
+  sortedScrollError = String(error).slice(0, 120)
+} finally {
+  // Leave the table in the default order with no query, whatever happened: the
+  // audition burst below reads the first rows and must not inherit a sorted
+  // broad result set.
+  await page.locator('.head-cell[data-sort-key="filename"]').click().catch(() => {})
+  await page.locator('#search-input').evaluate((input) =>
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, composed: true }))
+  ).catch(() => {})
+  await waitSettled().catch(() => {})
+}
+check(repainted, 'sorted broad search repaints after a deep drag', sortedScrollError, sortedScrollMs)
+if (sortedScrollMs !== null) {
+  reportLatency(
+    `ui - sort+drag @ ${sortedJump.toLocaleString()}`,
+    { min: sortedScrollMs, p50: sortedScrollMs, p95: sortedScrollMs, max: sortedScrollMs },
+    budgetFor(60, 400)
+  )
+}
+// The window must still take input after the drag, not just paint: a scrollbar
+// jump that leaves the command thread busy would paint and then ignore the next
+// click.
+const afterDrag = await timed(async () => {
+  await page.locator('.head-cell[data-sort-key="filesize"]').click()
+  await waitSettled()
+})
+check(
+  (await page.locator('.head-cell[data-sort-key="filesize"] .sort-arrow').count()) === 1,
+  'sort header still responds after a deep drag',
+  '',
+  afterDrag.ms
+)
+// Back to the default order for the audition burst, which reads the first rows.
+await page.locator('.head-cell[data-sort-key="filename"]').click()
+await waitSettled()
 
 // Rapid audition burst stresses overlapping decode/publish requests. Clicking a
 // row activates it synchronously; after all clicks, the last target must win.

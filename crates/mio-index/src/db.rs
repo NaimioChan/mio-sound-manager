@@ -29,9 +29,38 @@ use crate::folders::{build_folder_tree, folder_range, relative_folder, FolderNod
 ///
 /// 2 added `bpm`; 3 added metadata and native UCS fields; 4 adds UCS fields to FTS;
 /// 5 adds the details columns (`cover_hash`, `tags`, `details_indexed`) and the
-/// `sound_details` / `covers` tables. Rule-only changes use the dedicated backfill
-/// keys below rather than bumping this structural version.
-pub const SCHEMA_VERSION: i64 = 5;
+/// `sound_details` / `covers` tables; 6 adds a composite sort index for every
+/// sortable column. Rule-only changes use the dedicated backfill keys below rather
+/// than bumping this structural version.
+pub const SCHEMA_VERSION: i64 = 6;
+
+/// `meta` key recording which shape of sort indexes this database has.
+///
+/// The indexes are data, not structure: a library written before schema 6 still
+/// opens, it just pages sorted searches through a temp B-tree until they are
+/// built. Building them is 24 s on the 289k reference library, so it happens on
+/// the background index pass rather than on `open` — the recorded rule is what
+/// tells that pass the work is still owed.
+pub const SORT_INDEX_RULE_KEY: &str = "sort_index_rule";
+pub const SORT_INDEX_RULE: &str = "2";
+
+/// `(index suffix, order expression)` for every column the table can sort by.
+///
+/// The expression must match `SortColumn::sql` exactly, `COLLATE NOCASE` included:
+/// an index on `category` does not serve `ORDER BY category COLLATE NOCASE`.
+pub const SORT_INDEX_COLUMNS: &[(&str, &str)] = &[
+    ("favorite", "favorite"),
+    ("category", "category COLLATE NOCASE"),
+    ("duration", "duration"),
+    ("bpm", "bpm"),
+    ("channels", "channels"),
+    ("sample_rate", "sample_rate"),
+    ("filesize", "filesize"),
+    ("description", "description COLLATE NOCASE"),
+    ("ucs_category", "ucs_category COLLATE NOCASE"),
+    ("ucs_subcategory", "ucs_subcategory COLLATE NOCASE"),
+    ("cover_hash", "cover_hash"),
+];
 
 /// `meta` key recording which version of the tempo rule last touched the `bpm`
 /// column, and the current version.
@@ -936,15 +965,26 @@ impl IndexDb {
              CREATE INDEX IF NOT EXISTS idx_cover_hash ON sounds(cover_hash);
              CREATE INDEX IF NOT EXISTS idx_sample_rate ON sounds(sample_rate);",
         )?;
-        // Filename ties stay ascending in both directions, so a reverse scan of
-        // the ascending index cannot serve the descending sort.
-        for column in ["description", "ucs_category", "ucs_subcategory"] {
-            for dir in ["ASC", "DESC"] {
-                self.conn.execute_batch(&format!(
-                    "CREATE INDEX IF NOT EXISTS idx_sort_{column}_{dir}
-                     ON sounds({column} COLLATE NOCASE {dir}, filename COLLATE NOCASE ASC);"
-                ))?;
-            }
+        // One composite index per sortable column and direction, shaped exactly
+        // like `SortColumn::sql` + `order_tail`: `(column DIR, filename NOCASE
+        // ASC)`. The filename tail is the tiebreak every sort uses, and it has to
+        // be in the index or the ORDER BY cannot be served without a temp B-tree.
+        //
+        // The SQLite build bundled here (libsqlite3-sys 0.35, SQLite 3.50) cannot
+        // put `NULLS LAST` in an index definition ("unsupported use of NULLS
+        // LAST"), but it still uses a plain ascending index for `... ASC NULLS
+        // LAST` — it scans forward and stops before the NULLs. So the index holds
+        // the column's own direction and the query's `NULLS LAST` is honoured at
+        // read time; rows come back in exactly the order the unindexed sort
+        // produces (verified for all 22 column/direction pairs).
+        //
+        // `open` creates them, `open_fast` does not: building 22 of them is 24 s
+        // on the 289k reference library, and that is a background-pass cost, not
+        // a first-frame cost. `ensure_sort_indexes` records the rule so the pass
+        // knows the work is owed, and `end_bulk` recreates them after a full scan
+        // (where maintaining them per row costs 29 s of a 37 s write).
+        if backfill {
+            self.ensure_sort_indexes()?;
         }
         if !has("metadata_indexed") {
             self.conn.execute_batch(
@@ -1242,6 +1282,34 @@ impl IndexDb {
             .flatten())
     }
 
+    /// Create the composite sort indexes if this database does not have them yet.
+    ///
+    /// Idempotent and cheap when the rule already matches: it is one `meta` read.
+    /// When it does not, this is the 24 s build measured on the 289k reference
+    /// library, which is why only `open` (CLI, tests) and the background index
+    /// pass call it — never `open_fast`, which is the app's first-frame path.
+    ///
+    /// The indexes are per `(column, direction)` rather than a single ascending
+    /// one because SQLite cannot serve a descending ORDER BY from a plain
+    /// ascending composite: it needs the whole key reversed, and `NULLS LAST` is
+    /// not expressible in a schema here. Two indexes per column is the shape that
+    /// removes the temp B-tree for both directions.
+    pub fn ensure_sort_indexes(&self) -> Result<()> {
+        if self.get_meta(SORT_INDEX_RULE_KEY)?.as_deref() == Some(SORT_INDEX_RULE) {
+            return Ok(());
+        }
+        for (column, expr) in SORT_INDEX_COLUMNS {
+            for dir in ["ASC", "DESC"] {
+                self.conn.execute_batch(&format!(
+                    "CREATE INDEX IF NOT EXISTS idx_sort_{column}_{dir}
+                     ON sounds({expr} {dir}, filename COLLATE NOCASE ASC);"
+                ))?;
+            }
+        }
+        self.set_meta(SORT_INDEX_RULE_KEY, SORT_INDEX_RULE)?;
+        Ok(())
+    }
+
     /// Write a batch of rows in one transaction.
     ///
     /// This is the only hot write path. The statement is prepared once and
@@ -1418,6 +1486,11 @@ impl IndexDb {
     /// Schedule a new extraction rule from the metadata worker. Commit the
     /// version and pending bits together, so reopening can resume a partial pass.
     pub fn prepare_metadata_pass(&mut self) -> Result<()> {
+        // A library written before the composite sort indexes still opens (and
+        // still pages, just through a temp B-tree). This worker is the first thing
+        // that runs with the time to build them, so it pays the 24 s here rather
+        // than on `open_fast`'s first frame.
+        self.ensure_sort_indexes()?;
         if self.get_meta(METADATA_BACKFILL_KEY)?.as_deref() == Some(METADATA_BACKFILL) {
             return Ok(());
         }
@@ -1788,6 +1861,11 @@ impl IndexDb {
         // 16 s of a 82 s pass. Dropping and rebuilding once is the documented
         // bulk-load pattern and measured 4 s for the whole rebuild.
         //
+        // The 22 composite sort indexes are the extreme case of the same rule:
+        // maintained per row they cost 29 s of a 37 s write on a 200k-row
+        // synthetic library (against 7.5 s with them dropped), and rebuilding
+        // them afterwards is 3.5 s there / 24 s on the 289k reference library.
+        //
         // The UNIQUE index on `path` stays: the upsert's `ON CONFLICT(path)`
         // clause needs it, and without it every insert would be a table scan.
         self.conn.execute_batch(
@@ -1801,6 +1879,13 @@ impl IndexDb {
              DROP INDEX IF EXISTS idx_mtime;
              DROP INDEX IF EXISTS idx_bpm;",
         )?;
+        for (column, _) in SORT_INDEX_COLUMNS {
+            for dir in ["ASC", "DESC"] {
+                self.conn.execute_batch(&format!(
+                    "DROP INDEX IF EXISTS idx_sort_{column}_{dir};"
+                ))?;
+            }
+        }
         self.set_meta("fts_dirty", "1")?;
         Ok(())
     }
@@ -1823,6 +1908,12 @@ impl IndexDb {
              CREATE INDEX IF NOT EXISTS idx_mtime ON sounds(mtime_ns);
              CREATE INDEX IF NOT EXISTS idx_bpm ON sounds(bpm);",
         )?;
+        // `begin_bulk` dropped these; recreating them here is the whole reason it
+        // did. The rule is cleared first so `ensure_sort_indexes` cannot short-
+        // circuit on a stamp from before the drop.
+        self.conn
+            .execute_batch("DELETE FROM meta WHERE key = 'sort_index_rule';")?;
+        self.ensure_sort_indexes()?;
         let triggers = Instant::now();
         self.create_fts()?;
         let fts = Instant::now();
@@ -2225,20 +2316,47 @@ impl IndexDb {
     }
 
     /// The page read from `_search_hits`.
+    ///
+    /// Two shapes, chosen by the sort column:
+    ///
+    /// * **Filename** keeps `INDEXED BY idx_filename`. That index is already in
+    ///   the sort order and is never dropped by `begin_bulk`, so the page is a
+    ///   plain index scan against the hit-set primary key (35 ms for `s` on the
+    ///   1M library). Nothing here may regress it.
+    /// * **Every other column** joins the hit set to `sounds` and lets the
+    ///   planner pick `idx_sort_<column>_<dir>`. Pinning `INDEXED BY idx_filename`
+    ///   here was the reported hang: the name index cannot serve a foreign sort,
+    ///   so SQLite walked every candidate and temp-sorted them, and a deep
+    ///   `OFFSET` was paid inside that sort. On the 289k reference library `s`
+    ///   sorted by duration cost 15 s at offset 144,477 (21.8 s at the tail);
+    ///   with the join and the composite index the same page is 0.07 s, and the
+    ///   rows are identical for all 22 column/direction pairs.
+    ///
+    /// The join deliberately carries **no** `INDEXED BY`. The sort indexes are
+    /// dropped by `begin_bulk` on the indexer's connection, and a hint against a
+    /// missing index is a hard error — the `summary` bug in `docs/index.md`. With
+    /// no hint, a library mid-rebuild falls back to the planner's temp sort
+    /// (slow, correct) instead of failing the page outright.
     fn build_hit_set_sql(
         &self,
         params: &SearchParams,
     ) -> (String, Vec<rusqlite::types::Value>) {
         let order = Self::search_order(params);
         let limit = if params.limit == 0 { 50 } else { params.limit };
-        (
+        let sql = if matches!(params.sort_by, Some(SortColumn::Filename) | None) {
             format!(
                 "SELECT {SOUND_COLUMNS} FROM sounds s INDEXED BY idx_filename \
                  WHERE s.id IN (SELECT id FROM temp._search_hits){order} LIMIT {limit} OFFSET {}",
                 params.offset
-            ),
-            Vec::new(),
-        )
+            )
+        } else {
+            format!(
+                "SELECT {SOUND_COLUMNS} FROM temp._search_hits h JOIN sounds s ON s.id = h.id\
+                 {order} LIMIT {limit} OFFSET {}",
+                params.offset
+            )
+        };
+        (sql, Vec::new())
     }
 
     /// Whether the prefix mode matches anything for this filter.
@@ -4242,6 +4360,104 @@ mod tests {
         }
     }
 
+    /// The reported hang: a wide hit set sorted by anything other than the file
+    /// name used to walk `idx_filename` and temp-sort every candidate, so a deep
+    /// `OFFSET` was paid inside that sort (15 s at the middle of the 289k
+    /// reference library, 21.8 s at the tail).
+    ///
+    /// The fix joins the hit set to `sounds` and lets the planner pick the
+    /// composite sort index. This test pins the two things that make that safe:
+    /// the plan is an index scan with no temp B-tree, and the page is the same
+    /// rows in the same order as a full sort of the same filter.
+    #[test]
+    fn a_sorted_hit_set_page_is_served_by_its_composite_index() {
+        let mut db = db();
+        let mut rows = Vec::new();
+        for index in 0..800 {
+            let mut value = row(&format!("C:/lib/Kick_{index:04}.wav"), "Drums");
+            value.path = format!("C:/lib/take{:03}/Kick_{index:04}.wav", index % 7);
+            // Spread the sort keys so ties and NULLs are both exercised.
+            value.duration_s = Some((index % 13) as f64);
+            value.filesize = 100 + (index % 17) as u64;
+            value.bpm = if index % 5 == 0 {
+                None
+            } else {
+                Some(80.0 + (index % 7) as f64)
+            };
+            if index % 4 == 0 {
+                value.category = "Foley".into();
+            }
+            rows.push(value);
+        }
+        db.upsert_batch(&rows).unwrap();
+
+        // Every sort column except filename, in both directions. `filename` is the
+        // documented exception: it keeps `idx_filename`, covered by the walk test.
+        let sorts = [
+            SortColumn::Favorite,
+            SortColumn::Category,
+            SortColumn::Duration,
+            SortColumn::Bpm,
+            SortColumn::Channels,
+            SortColumn::SampleRate,
+            SortColumn::Filesize,
+            SortColumn::Description,
+            SortColumn::UcsCategory,
+            SortColumn::UcsSubcategory,
+            SortColumn::Cover,
+        ];
+
+        for sort in sorts {
+            for dir in [SortDir::Asc, SortDir::Desc] {
+                let mut params = SearchParams::new("kick");
+                params.sort_by = Some(sort);
+                params.sort_dir = Some(dir);
+                params.limit = 40;
+                // Wide enough that the count materialises the hit set.
+                assert_eq!(db.count_matching(&params).unwrap(), 800);
+                let page = db.search(&params).unwrap();
+
+                // The reference: the same filter and order read through the direct
+                // `Sort` shape, which is what a narrow filter gets and what the
+                // rows must match exactly.
+                let (direct_sql, direct_args) = IndexDb::build_search_sql_shaped(
+                    &params,
+                    SOUND_COLUMNS,
+                    false,
+                    false,
+                    &[],
+                    None,
+                    PageShape::Sort,
+                );
+                let mut reference = db.read_sounds(&direct_sql, &direct_args).unwrap();
+                reference.truncate(40);
+                assert_eq!(
+                    page.iter().map(|s| s.id).collect::<Vec<_>>(),
+                    reference.iter().map(|s| s.id).collect::<Vec<_>>(),
+                    "{sort:?} {dir:?} must match the direct page"
+                );
+
+                // The plan: an index scan, no temp B-tree, no forced name index.
+                let (sql, args) = db.build_hit_set_sql(&params);
+                let plan = plan_of(&db, &sql, &args);
+                assert!(
+                    plan.iter().any(|detail| detail.contains("idx_sort_")),
+                    "{sort:?} {dir:?} should use its composite sort index: {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|detail| detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+                    "{sort:?} {dir:?} must not temp-sort the hit set: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|detail| detail.contains("idx_filename")),
+                    "{sort:?} {dir:?} must not walk the filename index: {plan:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_stale_hit_set_is_not_served_after_a_write() {
         let mut db = db();
@@ -4496,10 +4712,10 @@ mod tests {
             "cover filter should use its index: {plan:?}"
         );
 
-        // Sorting by the cover groups equal hashes; it may sort through a temp
-        // B-tree (the documented fallback) but must not scan the table to build the
-        // ORDER BY. Assert what the plan actually does so a future index change is
-        // a visible decision rather than a silent scan.
+        // Sorting by the cover groups equal hashes. It is served by the composite
+        // sort index now, so the plan is an index scan and not a temp B-tree —
+        // assert the index rather than tolerating a fallback, so a future index
+        // change is a visible decision.
         let sort_plan: Vec<String> = db
             .connection()
             .prepare(
@@ -4513,14 +4729,16 @@ mod tests {
             .map(|row| row.unwrap())
             .collect();
         assert!(
-            sort_plan.iter().any(|detail| detail.contains("idx_cover_hash"))
-                || sort_plan.iter().any(|detail| detail.contains("USE TEMP B-TREE")),
-            "cover sort should either walk the index or sort a bounded set: {sort_plan:?}"
+            sort_plan
+                .iter()
+                .any(|detail| detail.contains("idx_sort_cover_hash_ASC")),
+            "cover sort should be served by its composite sort index: {sort_plan:?}"
         );
         assert!(
-            !sort_plan.iter().any(|detail| detail.contains("SCAN sounds"))
-                || sort_plan.iter().any(|detail| detail.contains("idx_cover_hash")),
-            "cover sort must not be an unindexed table scan: {sort_plan:?}"
+            !sort_plan
+                .iter()
+                .any(|detail| detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "cover sort must not fall back to a temp B-tree: {sort_plan:?}"
         );
     }
 
