@@ -153,4 +153,4 @@ The window-driving `check-*.mjs` assert on English copy and pin `mio:locale` to 
 | 分类词典生成器（勿手改 `dictionary.rs` / `ucs.rs`） | `tools/gen-category-dict.py` |
 | UCS 兜底词表：映射、导入、证据、报告 | `tools/ucs_mapping.py`、`tools/import-ucs.py`、`tools/ucs-evidence.py`、`tools/ucs-report.py` |
 | 分类器的 Python 镜像（测速用，先过 `mio-cli classify-check`） | `tools/classify-mirror.py` |
-| Handoff log（进度与遗留，AGENTS.md 不记进度） | `docs/agent-log.md` |
+| Handoff log（进度与遗留）与下一步开发目标（本机，已 gitignore） | `docs/agent-log.md`、`docs/plan.md` |
