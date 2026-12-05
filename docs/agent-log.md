@@ -14,6 +14,19 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-05 19:15 · opencode · 打包并发布 v0.3.4（草稿待审）
+
+- 改：`Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `check-shipped.mjs` / 三份 README 徽章 → `0.3.4`。
+- 验证：`./tools/build-app.sh`（ASIO）与 `tauri build --features asio --bundles nsis` 成功（安装包 4.80 MiB，
+  SHA-256 `515ddd7b…84ed2`）；静默安装 `/S` 覆盖升级后，装机版 `check-shipped.mjs 9227` **21 项全过**
+  （`0.3.4`、ASIO、cover 列、inspector、`get_cover_thumbnails`、`get_loop`、品牌标记）。
+  本机 profile 的 `mio:theme` 是 `tokyo-night`，会让三条默认主题断言失败（不是打包问题）；
+  临时清掉该键跑完 `check-shipped` 后已还原。
+- 发布：`master` 与 tag `v0.3.4` 已推，远端回读 `089d624` / `3aafecb` 一致。GitHub release 以
+  **草稿**存在，只附 `Mio-Sound-Manager_0.3.4_x64-setup.exe`（按要求不传 LICENSE 与
+  THIRD-PARTY-NOTICES.md）。说明写了一行标题加修复原因与实测，等用户审阅后手动发布。
+- 遗留：草稿未发布。
+
 ## 2026-12-05 17:40 · opencode · 修宽命中集在非 filename 排序下的深 offset 卡死（schema 6）
 
 - 因：`docs/plan.md` #1。用户实际遇到的「未响应」——宽命中集按 Length / BPM / Size 等列排序、
