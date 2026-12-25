@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "mio-app"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "image",
  "log",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "mio-cli"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "mio-engine",
@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "mio-engine"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "arc-swap",
  "asio-sys",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "mio-index"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aho-corasick",
  "log",
