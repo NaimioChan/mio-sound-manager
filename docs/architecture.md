@@ -303,7 +303,7 @@ FTS5 配置不变（`unicode61 remove_diacritics 2`，索引 `filename`/`categor
 
 | 风险 | 影响 | 缓解 |
 | --- | --- | --- |
-| **Tauri 2 的拖拽导出在 Windows 上可用性** | ~~高~~ **已解除（2026-11-16）** | `tauri-plugin-drag` 2.1.1 → `drag` 2.1.1 → `OleInitialize` + `SHCreateShellItemArrayFromIDLists` + `BHID_DataObject` + `DoDragDrop`，产出标准 `CF_HDROP`。实测拖进 Cubase 16 / REAPER / FL Studio 均被接受，单文件、多文件、含中文与空格的文件名都通过。验证程序在 `probes/tauri-drag-p0`。**遗留**：`start_drag` 的 `onEvent` 回调从不触发，产品里不能用它判断拖拽结果 |
+| **Tauri 2 的拖拽导出在 Windows 上可用性** | ~~高~~ **已解除（2026-11-16）** | `tauri-plugin-drag` 2.1.1 → `drag` 2.1.1 → `OleInitialize` + `SHCreateShellItemArrayFromIDLists` + `BHID_DataObject` + `DoDragDrop`，产出标准 `CF_HDROP`。实测拖进 Cubase 16 / REAPER / FL Studio 均被接受，单文件、多文件、含中文与空格的文件名都通过。验证程序在 `probes/tauri-drag-p0`。**遗留**：`start_drag` 的 `onEvent` 回调从不触发，产品里不能用它判断拖拽结果。**2026-12-25**：2.1.1 在超过 `MAX_PATH` 的路径上 `unwrap` panic 导致进程退出，已升到 `tauri-plugin-drag` 2.2.0（`drag` 2.2.0 会剥掉 `\\?\`、不可解析路径返回 `InvalidShellPath`） |
 | ASIO 可选后端的构建复杂度 | 中 | 用 feature flag 隔离，默认不编译 |
 | 独占模式在 ASIO 下是否也抢设备 | 中 | 需开着真实 DAW 复测（上轮只测了 cpal 双实例） |
 | 变速不变调（stretch）的实现 | 中 | ffmpeg 的 `atempo` 只在导出用；实时预览需要 Rust 侧时间伸缩，可能要用 `signalsmith-stretch` 或降级为「预览不处理变速」 |

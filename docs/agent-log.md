@@ -14,6 +14,13 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-25 19:00 · opencode · 修拖出文件时因 MAX_PATH 长路径崩溃
+
+- 因：从列表或波形拖出文件走 `plugin:drag|start_drag` → `drag` 2.1.1。它先 `dunce::canonicalize`，对超过 `MAX_PATH` 的路径保留 `\\?\`，再把该形式交给 `ILCreateFromPathW` 得到 NULL 的 PIDL；`get_file_item_id` 返回 null，`get_shell_item_array` 的 `SHCreateShellItemArrayFromIDLists(...).unwrap()` 在 Tauri 主线程上 panic，整个进程退出（无窗口提示）。两个采样库分别有 29,708 / 2,345 条这种路径（本机 289k 库路径 UTF-16 长 260–391）。条目越界才崩，所以用户无法从界面定位。
+- 改：`crates/mio-app/Cargo.toml` 的 `tauri-plugin-drag` 2.1.1 → 2.2.0（`drag` 2.2.0：`shell_path` 去掉 `\\?\` 前缀，`drag_paths` 先 `metadata` 并返回 `InvalidShellPath` 而非 `unwrap`；Windows 长路径、`\\?\`、不存在路径都变成可处理的错误）；`Cargo.lock` 随之把 `tauri` 2.12.5 → 2.13.1、`tao` 0.37.2 → 0.38.0、`wry` 0.57.2 → 0.58.2（tauri-plugin-drag 2.2.0 要求 tauri 2.13）。
+- 验证：`cargo check -p mio-app --release` 通过；`cargo test --release`（32 + 165 通过，含 mio-index 与 mio-engine）及 `cargo test --release -p mio-app`（39 通过）全绿。未跑 CDP 脚本（本机没有可用的实际拖拽目标；该缺陷属于原生 OLE 路径，之前也不可用 CDP 覆盖）。
+- 遗留：未在真实 DAW 中用长路径素材做人工拖入验收；下次构建安装包后应拖一条 >260 字符的 WAV 到 DAW 确认。
+
 ## 2026-12-05 19:15 · opencode · 打包并发布 v0.3.4（草稿待审）
 
 - 改：`Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `check-shipped.mjs` / 三份 README 徽章 → `0.3.4`。
