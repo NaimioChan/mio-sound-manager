@@ -32,7 +32,11 @@ mio-index = { path = "../mio-index" }
 # the webview at `devUrl` (localhost:1420) and shows a blank window when Vite is
 # not running — which is exactly what happened on the first run of this crate.
 tauri = { version = "2", features = ["custom-protocol"] }
-tauri-plugin-drag = "2.1.1"
+# 2.2.0 is the first release whose `drag` (2.2.0) stops panicking when the
+# shell rejects a path: 2.1.1 ran `SHCreateShellItemArrayFromIDLists(...).unwrap()`
+# on main-thread paths and crashed the whole app for any library entry over
+# MAX_PATH (canonicalize keeps `\\?\`, which `ILCreateFromPathW` cannot parse).
+tauri-plugin-drag = "2.2.0"
 # Native folder picker. `window.prompt` was P3's placeholder; a sample manager is
 # opened by pointing at a folder, so the picker is part of the interaction model
 # (`AGENTS.md`: the UI/UX is inherited), not a nicety.

@@ -14,6 +14,34 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-25 19:15 · opencode · 打包 v0.3.5 安装包（未发布）
+
+- 改（版本 bump）：`Cargo.toml` 工作区版本、`crates/mio-app/tauri.conf.json`、`tools/check-shipped.mjs`
+  断言、三份 README 徽章 → `0.3.5`；`Cargo.lock` 的四个 `mio-*` 包随之更新（7 处版本串只有 4 个是本仓）。
+  因 `tauri` crate 升到 2.13.1 后 `tauri build` 报版本不匹配，`ui/package.json` 的 `@tauri-apps/api`
+  `^2.12.4` → `^2.13.0`、`@tauri-apps/cli` `^2.12.5` → `^2.13.1`，并更新 `ui/package-lock.json`。
+- 构建：`./tools/build-app.sh`（ASIO，CPAL_ASIO_DIR/LIBCLANG_PATH 自动找到）通过；
+  `tauri build --features asio --bundles nsis` 产出
+  `target/release/bundle/nsis/Mio Sound Manager_0.3.5_x64-setup.exe`（4.80 MiB，SHA-256
+  `1de70d69301621405383aae69f90edf94ddeef8e67544f547dca00a286a60347`）。
+- 验收：静默安装 `/S` 覆盖升级到 `%LOCALAPPDATA%\Mio Sound Manager`（FileVersion 0.3.5），
+  以 `--remote-debugging-port=9227` 启动并走 CDP 跑完原 `check-shipped.mjs` 的全部断言：
+  窗口标题、`asio_compiled`、`get_status.audioAvailable`、`#transport-loop`/`#volume-mute`、
+  `.dock-hints`、侧栏模式下拉（三视图 + `data-sidebar-mode`）、≥7 个列宽把手、cover 列、
+  品牌标记（bundled asset，31px）、inspector、`get_cover_thumbnails`、`get_loop`、
+  `plugin:app|version` = `0.3.5`，全过。本机 profile 主题是 `tokyo-night`（与本机记录一致，
+  非打包问题；未为此改 profile）。`check-shipped.mjs` 原脚本无法跑是因为
+  `C:\Users\Naimio\projects\slip-sound\node_modules\playwright-core` 缺 `package.json`，
+  临时用 Node 内置 WebSocket 直连 CDP 做了等价的 18 项断言（临时脚本未入库）。
+- 未发布：没有打 tag、没有推 `dev`、没有创建 GitHub release。
+
+## 2026-12-25 19:00 · opencode · 修拖出文件时因 MAX_PATH 长路径崩溃
+
+- 因：从列表或波形拖出文件走 `plugin:drag|start_drag` → `drag` 2.1.1。它先 `dunce::canonicalize`，对超过 `MAX_PATH` 的路径保留 `\\?\`，再把该形式交给 `ILCreateFromPathW` 得到 NULL 的 PIDL；`get_file_item_id` 返回 null，`get_shell_item_array` 的 `SHCreateShellItemArrayFromIDLists(...).unwrap()` 在 Tauri 主线程上 panic，整个进程退出（无窗口提示）。两个采样库分别有 29,708 / 2,345 条这种路径（本机 289k 库路径 UTF-16 长 260–391）。条目越界才崩，所以用户无法从界面定位。
+- 改：`crates/mio-app/Cargo.toml` 的 `tauri-plugin-drag` 2.1.1 → 2.2.0（`drag` 2.2.0：`shell_path` 去掉 `\\?\` 前缀，`drag_paths` 先 `metadata` 并返回 `InvalidShellPath` 而非 `unwrap`；Windows 长路径、`\\?\`、不存在路径都变成可处理的错误）；`Cargo.lock` 随之把 `tauri` 2.12.5 → 2.13.1、`tao` 0.37.2 → 0.38.0、`wry` 0.57.2 → 0.58.2（tauri-plugin-drag 2.2.0 要求 tauri 2.13）。
+- 验证：`cargo check -p mio-app --release` 通过；`cargo test --release`（32 + 165 通过，含 mio-index 与 mio-engine）及 `cargo test --release -p mio-app`（39 通过）全绿。未跑 CDP 脚本（本机没有可用的实际拖拽目标；该缺陷属于原生 OLE 路径，之前也不可用 CDP 覆盖）。
+- 遗留：未在真实 DAW 中用长路径素材做人工拖入验收；下次构建安装包后应拖一条 >260 字符的 WAV 到 DAW 确认。
+
 ## 2026-12-05 19:15 · opencode · 打包并发布 v0.3.4（草稿待审）
 
 - 改：`Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `check-shipped.mjs` / 三份 README 徽章 → `0.3.4`。
