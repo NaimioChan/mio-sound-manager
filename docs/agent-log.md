@@ -14,6 +14,12 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-29 20:38 · opencode · 提交 dev 并打包 v0.3.7
+
+- 提交：`e71ae94` `fix(ui): stop playback on drag-out and keep waveform usable`（拖出停播、停播后波形保持可用、移除右上角通知条）；版本 bump 至 `0.3.7`（v0.3.6 已被之前那次坏提交占用）。
+- 构建：`./tools/build-app.sh`（ASIO）通过；`./ui/node_modules/.bin/tauri build --features asio --bundles nsis` 产出 `target/release/bundle/nsis/Mio Sound Manager_0.3.7_x64-setup.exe`（4.80 MiB，SHA-256 `fa68165c3519a7c56b474a86ae046a3405c5461045a1ed9f10c45f32c79418f7`）。
+- 遗留：未推送远端、未打 tag、未创建 release；未安装运行安装包做 `check-shipped` 验收（等用户测试安装包）。
+
 ## 2026-12-29 20:21 · opencode · 修拖出后波形失效并移除右上角通知
 
 - 修：`WaveformDock` 的几何时长改以 `get_waveform.durationS` 为主、`row.durationS` 兜底，播放快照只作最后兜底；停播（含拖出选区前的停播）清空引擎槽位导致 `durationS = 0` 时，选区仍绘制，单击定位与重新框选继续可用。
