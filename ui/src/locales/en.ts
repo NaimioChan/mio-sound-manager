@@ -14,7 +14,6 @@ export const en = {
   'common.save': 'Save',
   'common.done': 'Done',
   'common.clear': 'Clear',
-  'common.dismiss': 'Dismiss',
   'common.collapse': 'Collapse',
   'common.expand': 'Expand',
 
@@ -54,7 +53,6 @@ export const en = {
   'status.updateCheck': 'Check for updates',
   'status.updateChecking': 'Checking for updates…',
   'status.updateDownloading': 'Downloading version {version}…',
-  'status.updateFailed': 'The update could not be installed: {reason}',
 
   // --------------------------------------------------------- text field menu
   'editMenu.cut': 'Cut',
@@ -85,16 +83,6 @@ export const en = {
   'libMenu.fullReindex': 'Full reindex',
   'libMenu.close': 'Close library',
 
-  // ---------------------------------------------------------------- notices
-  'notice.pathsCopied': '{count} paths copied',
-  'notice.pathCopied': '1 path copied',
-  'notice.undid': 'Undid {label}',
-  'notice.redid': 'Redid {label}',
-  'notice.selected': '{count} selected',
-  'notice.regionExported': 'wrote {name} — drop it where you need it',
-  'notice.indexSkippedDirs': 'Skipped {count} directories: {paths}',
-  'notice.playbackInterrupted': 'Could not continue {name} from {time}',
-
   // What an undoable edit was. Title case: these appear as tooltips and after
   // "Undid"/"Redid", where the sentence form is lowercased by `editKindName`.
   'edit.favorite': 'Add to Favorites',
@@ -121,7 +109,6 @@ export const en = {
   'index.finishing': 'finishing up…',
   'index.metadata': 'Reading embedded metadata {done} / {total}',
   'index.metadataFailed': 'Metadata skipped for {count} files',
-  'notice.metadataFailed': 'Metadata could not be read for {count} files',
 
   // ------------------------------------------------------------ table header
   'col.name': 'Name',
@@ -187,7 +174,6 @@ export const en = {
   'inspector.tags': 'Tags',
   'inspector.tagsLazy': 'Read from the file now; not indexed for search yet',
   'inspector.tagsTruncated': 'Longer values were truncated',
-  'notice.valueCopied': 'Copied {value}',
 
   // ------------------------------------------------- tag values
   'tag.artist': 'Artist',

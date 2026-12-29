@@ -21,7 +21,6 @@ export const ja: Record<MessageKey, string> = {
   'common.save': '保存',
   'common.done': '完了',
   'common.clear': 'クリア',
-  'common.dismiss': '閉じる',
   'common.collapse': '折りたたむ',
   'common.expand': '展開',
 
@@ -57,7 +56,6 @@ export const ja: Record<MessageKey, string> = {
   'status.updateCheck': '更新を確認',
   'status.updateChecking': '更新を確認しています…',
   'status.updateDownloading': 'バージョン {version} をダウンロードしています…',
-  'status.updateFailed': '更新をインストールできませんでした: {reason}',
 
   'editMenu.cut': '切り取り',
   'editMenu.copy': 'コピー',
@@ -84,15 +82,6 @@ export const ja: Record<MessageKey, string> = {
   'libMenu.fullReindex': '完全に再構築',
   'libMenu.close': 'ライブラリを閉じる',
 
-  'notice.pathsCopied': '{count} 件のパスをコピーしました',
-  'notice.pathCopied': 'パスを 1 件コピーしました',
-  'notice.undid': '{label}を元に戻しました',
-  'notice.redid': '{label}をやり直しました',
-  'notice.selected': '{count} 件選択',
-  'notice.regionExported': '{name} を書き出しました — 必要な場所へドロップしてください',
-  'notice.indexSkippedDirs': '{count} 個のディレクトリを読み取れずスキップしました: {paths}',
-  'notice.playbackInterrupted': '{name} を {time} から続けて再生できません',
-
   'edit.favorite': 'お気に入りに追加',
   'edit.unfavorite': 'お気に入りから削除',
   'edit.setCategory': 'カテゴリの設定',
@@ -116,7 +105,6 @@ export const ja: Record<MessageKey, string> = {
   'index.finishing': '仕上げ中…',
   'index.metadata': '埋め込みメタデータを読み取り中 {done} / {total}',
   'index.metadataFailed': '{count} ファイルのメタデータをスキップ',
-  'notice.metadataFailed': '{count} ファイルのメタデータを読み取れませんでした',
 
   'col.name': '名前',
   'col.cover': 'カバー',
@@ -180,7 +168,6 @@ export const ja: Record<MessageKey, string> = {
   'inspector.tags': 'タグ',
   'inspector.tagsLazy': 'ファイルから直接読み取りました。検索インデックスには未登録です',
   'inspector.tagsTruncated': '長い値は切り詰められています',
-  'notice.valueCopied': '{value} をコピーしました',
 
   'tag.artist': 'アーティスト',
   'tag.album': 'アルバム',

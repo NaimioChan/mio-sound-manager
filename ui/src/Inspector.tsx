@@ -33,7 +33,7 @@ export interface InspectorProps {
   onResize: (px: number) => void
   /** Append a value to the search terms. */
   onQueryTerm: (text: string) => void
-  /** Copy a value and show the existing notice. */
+  /** Copy a value to the clipboard. */
   onCopy: (value: string) => void
   /** Replace the filter with this absolute folder. */
   onFolder: (absolute: string) => void

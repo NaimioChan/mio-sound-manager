@@ -347,8 +347,6 @@ export function App() {
     redo: null
   })
 
-  const [notice, setNotice] = createSignal<string | null>(null)
-  const [metadataFailureShown, setMetadataFailureShown] = createSignal('')
   const [appVersion, setAppVersion] = createSignal('')
   /**
    * The newer release, when one was found. `null` covers both "up to date" and
@@ -415,32 +413,21 @@ export function App() {
   const playhead = usePlayhead()
 
   /**
-   * Show a playback-command failure, unless it is the "a newer request arrived"
-   * case.
-   *
-   * Superseding is normal: holding an arrow key or clicking the waveform faster
-   * than a decode completes cancels the older request by design. Showing it put an
-   * English backend string in the top bar on every other keypress, and it was not
-   * translatable because it was born in Rust (`AGENTS.md`).
+   * Record a playback-command failure in the console, unless it is the "a newer
+   * request arrived" case. Superseding is normal: holding an arrow key or clicking
+   * the waveform faster than a decode completes cancels the older request by
+   * design. Failures stay out of the UI.
    */
   const showPlaybackError = (error: unknown) => {
     const message = String(error)
     if (message.includes(SUPERSEDED_MESSAGE)) return
-    setNotice(message)
+    console.error(error)
   }
 
   createEffect(() => {
     const error = playhead.playbackError()
     if (!error) return
-    const seconds = Math.max(0, error.positionS)
-    const minutes = Math.floor(seconds / 60)
-    const rest = Math.floor(seconds % 60).toString().padStart(2, '0')
-    setNotice(
-      t('notice.playbackInterrupted', {
-        name: error.path.split(/[\\/]/).pop() ?? error.path,
-        time: `${minutes}:${rest}`
-      })
-    )
+    console.error('playback interrupted', error)
     playhead.clearPlaybackError()
   })
 
@@ -450,7 +437,7 @@ export function App() {
   let libraryAction = Promise.resolve()
   const queueLibraryAction = (action: () => Promise<void>) => {
     libraryAction = libraryAction.then(action).catch((e) => {
-      setNotice(String(e))
+      console.error(e)
     })
     return libraryAction
   }
@@ -504,7 +491,7 @@ export function App() {
     } catch (e) {
       if (sequence !== searchSequence) return
       setDataEpoch((epoch) => epoch + 1)
-      setNotice(String(e))
+      console.error(e)
     } finally {
       if (sequence === searchSequence) setQuerying(false)
     }
@@ -592,13 +579,6 @@ export function App() {
       setLibraries(nextLibraries)
       const active = nextLibraries.find((library) => library.active) ?? null
       setMetadataLibrary(active?.metadataIndexing ? active : null)
-      if (active?.metadataStatus === 'failed' && active.metadataFailed > 0) {
-        const key = `${active.root}:${active.metadataFailed}`
-        if (metadataFailureShown() !== key) {
-          setMetadataFailureShown(key)
-          setNotice(t('notice.metadataFailed', { count: active.metadataFailed }))
-        }
-      }
       if (next.library) {
         await Promise.all([loadTree(), loadSidebar(), loadHistory()])
       }
@@ -626,7 +606,7 @@ export function App() {
     try {
       await api.stop()
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     }
   }
 
@@ -702,7 +682,8 @@ export function App() {
       const state = await api.setLoop(next, next ? region() : null)
       setLooping(state.enabled)
     } catch (e) {
-      setNotice(String(e))
+      setLooping(false)
+      console.error(e)
     }
   }
 
@@ -719,6 +700,28 @@ export function App() {
   }
 
   /**
+   * Stop any audition before a drag-out hands files to the OS.
+   *
+   * The stop has to resolve before `startDrag`: the drag plugin runs the OLE
+   * drag loop on the main thread until the drop finishes, so IPC queued behind
+   * it does not run until the gesture ends. A missing audio device is not an
+   * error here — nothing is playing, and the drag must still start.
+   */
+  const stopForDrag = async () => {
+    try {
+      await api.stop()
+    } catch {
+      // No device open means nothing is playing; still hand the file over.
+    }
+  }
+
+  /** Drag files out of the manager, stopping any audition first. */
+  const dragFilesOut = async (paths: string[]) => {
+    await stopForDrag()
+    await startDrag(paths)
+  }
+
+  /**
    * Drag-out from the waveform's top band: hand material to the OS as a file drop.
    *
    * Which material depends on where the gesture started, and that is the whole
@@ -727,7 +730,9 @@ export function App() {
    * outside the selection is the source file, untouched.
    *
    * A DAW takes a file, not a frame range, so a selection is rendered to a WAV in
-   * the app's cache first and that path is what the drag carries.
+   * the app's cache first and that path is what the drag carries. Playback stops
+   * before either the export or the native drag so the audition does not keep
+   * sounding while the file is being handed over.
    */
   const dragRegionOut = async (atSeconds: number) => {
     const row = active()
@@ -735,16 +740,16 @@ export function App() {
     const selected = region()
     const inside = selected !== null && atSeconds >= selected[0] && atSeconds <= selected[1]
     if (!selected || !inside) {
-      await startDrag([row.path])
+      await dragFilesOut([row.path])
       return
     }
+    await stopForDrag()
     setExportingRegion(true)
     try {
       const exported = await api.exportRegion(row.path, selected[0], selected[1])
       await startDrag([exported])
-      setNotice(t('notice.regionExported', { name: exported.split(/[\\/]/).pop() ?? '' }))
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     } finally {
       setExportingRegion(false)
     }
@@ -769,23 +774,15 @@ export function App() {
 
     setIndexing({ label: t('index.indexing'), progress: null })
     try {
-      const result = await api.addLibrary(target, (progress) => {
+      await api.addLibrary(target, (progress) => {
         setIndexing({ label: t('index.indexing'), progress })
       })
       setIndexing(null)
-      if (result.skippedDirs.length > 0) {
-        setNotice(
-          t('notice.indexSkippedDirs', {
-            count: result.skippedDirs.length,
-            paths: result.skippedDirs.map((dir) => dir.path).join(', ')
-          })
-        )
-      }
       clearSelection()
       setSettingsOpen(false)
       await refresh()
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     } finally {
       setIndexing(null)
     }
@@ -800,22 +797,14 @@ export function App() {
   const reindexLibrary = async (root: string, full: boolean) => {
     setIndexing({ label: full ? t('index.fullReindex') : t('index.reindexing'), progress: null })
     try {
-      const result = await api.reindexLibrary(root, (progress) => {
+      await api.reindexLibrary(root, (progress) => {
         setIndexing({ label: full ? t('index.fullReindex') : t('index.reindexing'), progress })
       }, full)
       setIndexing(null)
-      if (result.skippedDirs.length > 0) {
-        setNotice(
-          t('notice.indexSkippedDirs', {
-            count: result.skippedDirs.length,
-            paths: result.skippedDirs.map((dir) => dir.path).join(', ')
-          })
-        )
-      }
       clearSelection()
       await refresh()
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     } finally {
       setIndexing(null)
     }
@@ -845,7 +834,7 @@ export function App() {
       setCoverEpoch((epoch) => epoch + 1)
       await refresh()
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     }
   }
 
@@ -859,7 +848,7 @@ export function App() {
       clearSelection()
       await refresh()
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     }
   }
 
@@ -882,13 +871,6 @@ export function App() {
         setLibraries(next)
         const active = next.find((library) => library.active) ?? null
         setMetadataLibrary(active?.metadataIndexing ? active : null)
-        if (active?.metadataStatus === 'failed' && active.metadataFailed > 0) {
-          const key = `${active.root}:${active.metadataFailed}`
-          if (metadataFailureShown() !== key) {
-            setMetadataFailureShown(key)
-            setNotice(t('notice.metadataFailed', { count: active.metadataFailed }))
-          }
-        }
         if (active && previous?.root === active.root &&
             ((previous.indexing && !active.indexing) || (previous.metadataIndexing && !active.metadataIndexing))) {
           // A finished pass means new tags and thumbnails exist. The rows did not
@@ -955,10 +937,6 @@ export function App() {
   const changeSelection = (count: number, nextActive: SoundRow | null) => {
     setSelectionCount(count)
     if (nextActive) setActive(nextActive)
-  }
-
-  const onSelectAll = (count: number) => {
-    setNotice(t('notice.selected', { count: count.toLocaleString() }))
   }
 
   /**
@@ -1290,7 +1268,6 @@ export function App() {
 
   const copyValue = (value: string) => {
     void navigator.clipboard.writeText(value)
-    setNotice(t('notice.valueCopied', { value }))
   }
 
   /**
@@ -1400,7 +1377,7 @@ export function App() {
       // reads.
       await Promise.all([loadSidebar(kind === 'setUcsCategory'), runSearch(), loadHistory()])
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     }
   }
 
@@ -1424,13 +1401,12 @@ export function App() {
     try {
       const kind = await api.undo()
       if (!kind) return
-      setNotice(t('notice.undid', { label: editKindName(kind) }))
       setFavoriteOverride(null)
       // Undo writes back whatever the edit changed, including UCS columns for a
       // category edit, so the catalog is rebuilt rather than assumed unchanged.
       await Promise.all([loadSidebar(true), runSearch(), loadHistory()])
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     }
   })
 
@@ -1438,11 +1414,10 @@ export function App() {
     try {
       const kind = await api.redo()
       if (!kind) return
-      setNotice(t('notice.redid', { label: editKindName(kind) }))
       setFavoriteOverride(null)
       await Promise.all([loadSidebar(true), runSearch(), loadHistory()])
     } catch (e) {
-      setNotice(String(e))
+      console.error(e)
     }
   })
 
@@ -1528,16 +1503,11 @@ export function App() {
   }
 
   const reveal = (row: SoundRow) => {
-    api.revealInFolder(row.path).catch((e) => setNotice(String(e)))
+    api.revealInFolder(row.path).catch((e) => console.error(e))
   }
 
   const copyPaths = (targets: SoundRow[]) => {
     void navigator.clipboard.writeText(targets.map((r) => r.path).join('\n'))
-    setNotice(
-      targets.length === 1
-        ? t('notice.pathCopied')
-        : t('notice.pathsCopied', { count: targets.length })
-    )
   }
 
   const menuItems = (): MenuItem[] => {
@@ -1660,7 +1630,7 @@ export function App() {
       {
         id: 'reveal',
         label: t('menu.reveal'),
-        onSelect: () => api.revealInFolder(library.root).catch((e) => setNotice(String(e)))
+        onSelect: () => api.revealInFolder(library.root).catch((e) => console.error(e))
       },
       {
         id: 'close',
@@ -1685,7 +1655,7 @@ export function App() {
       {
         id: 'reveal',
         label: t('folderMenu.reveal'),
-        onSelect: () => api.revealInFolder(current.path).catch((e) => setNotice(String(e)))
+        onSelect: () => api.revealInFolder(current.path).catch((e) => console.error(e))
       },
       {
         id: 'filter',
@@ -1697,7 +1667,6 @@ export function App() {
         label: t('folderMenu.copyPath'),
         onSelect: () => {
           void navigator.clipboard.writeText(current.path)
-          setNotice(t('notice.pathCopied'))
         }
       }
     ]
@@ -1899,7 +1868,7 @@ export function App() {
       .installUpdate(found.assetUrl, found.assetName ?? 'mio-setup.exe', found.pageUrl)
       .catch((e) => {
         setUpdateDownloading('')
-        setNotice(t('status.updateFailed', { reason: String(e) }))
+        console.error(e)
       })
   }
 
@@ -2145,12 +2114,6 @@ export function App() {
           />
         </Show>
 
-        <Show when={notice()}>
-          <button class="notice" onClick={() => setNotice(null)} title={notice() ?? t('common.dismiss')}>
-            {notice()}
-          </button>
-        </Show>
-
         <ix-icon-button
           id="settings-button"
           size="16"
@@ -2285,9 +2248,9 @@ export function App() {
                 onSort={changeSort}
                 onSelectionChange={changeSelection}
                 onActivate={activate}
+                onDragOut={(paths) => void dragFilesOut(paths)}
                 onRowMenu={setMenu}
                 onToggleFavorite={toggleFavorite}
-                onSelectAll={onSelectAll}
                 onHeaderMenu={(x, y) => setHeaderMenu({ x, y })}
                 coverEpoch={coverEpoch()}
                 onCoverSearch={showCoverExclusive}

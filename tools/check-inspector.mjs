@@ -452,8 +452,8 @@ try {
     check(callsAfter === callsBefore, 'copying the path does not re-query', `${callsBefore} → ${callsAfter}`)
   } else {
     check(
-      (await page.locator('.notice').textContent())?.includes('Copied'),
-      'copying the path shows the notice'
+      (await page.locator('.notice').count()) === 0,
+      'copying the path does not show a notice'
     )
   }
 

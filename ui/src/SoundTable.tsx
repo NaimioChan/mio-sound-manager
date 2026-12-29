@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from 'solid-js'
 import { categoryName, channelLabel, t } from './i18n'
-import { api, startDrag, type SearchRequest, type SoundRow } from './ipc'
+import { api, type SearchRequest, type SoundRow } from './ipc'
 import { formatBpm, formatBytes, formatRate } from './format'
 import { focusedElement, isTextEntry } from './keyboard'
 import {
@@ -193,9 +193,10 @@ interface Props {
   onSelectionChange: (count: number, active: SoundRow | null) => void
   /** Clicking a row plays it when auto-play is on. */
   onActivate: (row: SoundRow) => void
+  /** A row drag starts: stop any audition and hand these paths to the OS. */
+  onDragOut: (paths: string[]) => void
   onRowMenu: (request: RowMenuRequest) => void
   onToggleFavorite: (row: SoundRow) => void
-  onSelectAll: (count: number) => void
   /** Right-click on the header: show/hide columns, open column settings. */
   onHeaderMenu: (x: number, y: number) => void
   /**
@@ -863,7 +864,6 @@ export function SoundTable(props: Props) {
       event.preventDefault()
       setSelection({ mode: 'all', excluded: new Set() })
       props.onSelectionChange(props.matching, null)
-      props.onSelectAll(props.matching)
       return
     }
 
@@ -1009,7 +1009,7 @@ export function SoundTable(props: Props) {
     const targets = isSelected(found.row, found.index)
       ? selectedRows().map(({ row }) => row.path)
       : [found.row.path]
-    void startDrag(targets)
+    props.onDragOut(targets)
   }
 
   onMount(() => {

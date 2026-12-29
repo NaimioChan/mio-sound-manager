@@ -112,6 +112,15 @@ export function WaveformDock(props: Props) {
   const [peaks, setPeaks] = createSignal<number[] | null>(null)
   /** One envelope per channel for mono/stereo files; empty for wider ones. */
   const [lanes, setLanes] = createSignal<number[][]>([])
+  /**
+   * Duration of the loaded waveform, from `get_waveform`.
+   *
+   * Separate from `props.durationS`, which comes from the playback snapshot and
+   * drops to zero when the engine stops and clears its slot. The waveform still
+   * belongs to the active row after a stop (including the stop before a drag-out),
+   * so its geometry must not follow playback state.
+   */
+  const [waveDuration, setWaveDuration] = createSignal(0)
   const [loadError, setLoadError] = createSignal<string | null>(null)
   const [loading, setLoading] = createSignal(false)
   const [height, setHeight] = createSignal(120)
@@ -135,6 +144,7 @@ export function WaveformDock(props: Props) {
     const row = props.row
     setPeaks(null)
     setLanes([])
+    setWaveDuration(0)
     setLoadError(null)
     setDraft(null)
     if (!row) return
@@ -147,6 +157,7 @@ export function WaveformDock(props: Props) {
         if (cancelled) return
         setPeaks(w.peaks)
         setLanes(w.lanes)
+        setWaveDuration(w.durationS)
       })
       .catch((e) => {
         if (!cancelled) setLoadError(String(e))
@@ -257,6 +268,23 @@ export function WaveformDock(props: Props) {
   /** The region to draw: the live draft while dragging, otherwise the committed one. */
   const shownRegion = (): Region | null => draft() ?? props.region
 
+  /**
+   * The duration all waveform geometry is measured against.
+   *
+   * Prefer the waveform's own duration, then the row's probed duration, and use
+   * the playback snapshot only as a last resort. The playback snapshot is zero
+   * whenever no clip is loaded — which is exactly the state after stopping
+   * playback — and using it would hide the selection and reject every seek or
+   * new drag until the file was played again.
+   */
+  const clipDuration = (): number => {
+    const fromWave = waveDuration()
+    if (fromWave > 0) return fromWave
+    const fromRow = props.row?.durationS
+    if (fromRow != null && fromRow > 0) return fromRow
+    return props.durationS > 0 ? props.durationS : 0
+  }
+
   const drawHead = () => {
     const canvas = headCanvas
     const data = peaks()
@@ -278,7 +306,7 @@ export function WaveformDock(props: Props) {
     if (!ctx) return
     ctx.clearRect(0, 0, canvas.width, canvas.height)
 
-    const duration = props.durationS
+    const duration = clipDuration()
     if (duration <= 0) return
 
     // The selection is marked by taking light *away* from everything else, not by
@@ -314,7 +342,7 @@ export function WaveformDock(props: Props) {
   createEffect(() => {
     // Re-read the reactive dependencies before each paint so Solid tracks them.
     props.positionS
-    props.durationS
+    clipDuration()
     peaks()
     shownRegion()
     drawHead()
@@ -374,10 +402,11 @@ export function WaveformDock(props: Props) {
   /** Canvas x → seconds, clamped to the clip. */
   const secondsAt = (clientX: number): number => {
     const canvas = waveCanvas
-    if (!canvas || props.durationS <= 0) return 0
+    const duration = clipDuration()
+    if (!canvas || duration <= 0) return 0
     const rect = canvas.getBoundingClientRect()
     const fraction = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
-    return fraction * props.durationS
+    return fraction * duration
   }
 
   /** Whether a pointer at `clientY` is in the band that drags material out. */
@@ -399,11 +428,12 @@ export function WaveformDock(props: Props) {
   const edgeAt = (clientX: number, clientY: number): 'start' | 'end' | null => {
     const canvas = waveCanvas
     const region = props.region
-    if (!canvas || !region || props.durationS <= 0 || inGrabBand(clientY)) return null
+    const duration = clipDuration()
+    if (!canvas || !region || duration <= 0 || inGrabBand(clientY)) return null
     const rect = canvas.getBoundingClientRect()
     if (rect.width === 0) return null
-    const x0 = rect.left + (region[0] / props.durationS) * rect.width
-    const x1 = rect.left + (region[1] / props.durationS) * rect.width
+    const x0 = rect.left + (region[0] / duration) * rect.width
+    const x1 = rect.left + (region[1] / duration) * rect.width
     // The nearer edge wins when the region is narrower than two hit zones, so a
     // very short selection is still adjustable instead of being a dead zone.
     const toStart = Math.abs(clientX - x0)
@@ -440,7 +470,8 @@ export function WaveformDock(props: Props) {
    * plain click still lands on the exact frame it always did.
    */
   const onPointerDown = (event: PointerEvent) => {
-    if (event.button !== 0 || !props.row || props.durationS <= 0) return
+    const duration = clipDuration()
+    if (event.button !== 0 || !props.row || duration <= 0) return
 
     // Drag out first: the OS drag has to begin with the button down, so this is
     // the only moment it can start.
@@ -463,7 +494,7 @@ export function WaveformDock(props: Props) {
         const from = Math.min(anchor, to)
         let end = Math.max(anchor, to)
         if (end - from < MIN_REGION_S) {
-          end = Math.min(props.durationS, from + MIN_REGION_S)
+          end = Math.min(duration, from + MIN_REGION_S)
         }
         setDraft([from, end])
       }
@@ -477,7 +508,7 @@ export function WaveformDock(props: Props) {
         const from = Math.min(anchor, to)
         let end = Math.max(anchor, to)
         if (end - from < MIN_REGION_S) {
-          end = Math.min(props.durationS, from + MIN_REGION_S)
+          end = Math.min(duration, from + MIN_REGION_S)
         }
         props.onRegion([from, end])
       }
@@ -519,7 +550,7 @@ export function WaveformDock(props: Props) {
       const to = secondsAt(e.clientX)
       let from = Math.min(anchor, to)
       let end = Math.max(anchor, to)
-      if (end - from < MIN_REGION_S) end = Math.min(props.durationS, from + MIN_REGION_S)
+      if (end - from < MIN_REGION_S) end = Math.min(duration, from + MIN_REGION_S)
       if (end - from < MIN_REGION_S) from = Math.max(0, end - MIN_REGION_S)
       props.onRegion([from, end])
     }
@@ -536,8 +567,8 @@ export function WaveformDock(props: Props) {
     if (!props.row) return ''
     const mm = Math.floor(props.positionS / 60)
     const ss = (props.positionS % 60).toFixed(2).padStart(5, '0')
-    const dm = Math.floor(props.durationS / 60)
-    const ds = (props.durationS % 60).toFixed(2).padStart(5, '0')
+    const dm = Math.floor(clipDuration() / 60)
+    const ds = (clipDuration() % 60).toFixed(2).padStart(5, '0')
     return `${mm}:${ss} / ${dm}:${ds}`
   }
 

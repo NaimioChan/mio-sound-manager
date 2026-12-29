@@ -18,7 +18,6 @@ export const zh: Record<MessageKey, string> = {
   'common.save': '保存',
   'common.done': '完成',
   'common.clear': '清除',
-  'common.dismiss': '关闭',
   'common.collapse': '折叠',
   'common.expand': '展开',
 
@@ -53,7 +52,6 @@ export const zh: Record<MessageKey, string> = {
   'status.updateCheck': '检查更新',
   'status.updateChecking': '正在检查更新…',
   'status.updateDownloading': '正在下载 {version}…',
-  'status.updateFailed': '更新安装失败：{reason}',
 
   'editMenu.cut': '剪切',
   'editMenu.copy': '复制',
@@ -80,15 +78,6 @@ export const zh: Record<MessageKey, string> = {
   'libMenu.fullReindex': '完整重建索引',
   'libMenu.close': '关闭库',
 
-  'notice.pathsCopied': '已复制 {count} 个路径',
-  'notice.pathCopied': '已复制 1 个路径',
-  'notice.undid': '已撤销{label}',
-  'notice.redid': '已重做{label}',
-  'notice.selected': '已选 {count} 项',
-  'notice.regionExported': '已写出 {name}，拖到需要的地方即可',
-  'notice.indexSkippedDirs': '有 {count} 个目录无法读取，已跳过：{paths}',
-  'notice.playbackInterrupted': '无法从 {time} 继续播放 {name}',
-
   'edit.favorite': '加入收藏',
   'edit.unfavorite': '取消收藏',
   'edit.setCategory': '设置分类',
@@ -112,7 +101,6 @@ export const zh: Record<MessageKey, string> = {
   'index.finishing': '正在收尾…',
   'index.metadata': '正在读取嵌入式 metadata {done} / {total}',
   'index.metadataFailed': '{count} 个文件的 metadata 已跳过',
-  'notice.metadataFailed': '{count} 个文件的 metadata 读取失败',
 
   'col.name': '名称',
   'col.cover': '封面',
@@ -176,7 +164,6 @@ export const zh: Record<MessageKey, string> = {
   'inspector.tags': '标签',
   'inspector.tagsLazy': '刚从文件读取，尚未进入搜索索引',
   'inspector.tagsTruncated': '过长的值已截断',
-  'notice.valueCopied': '已复制 {value}',
 
   'tag.artist': '艺术家',
   'tag.album': '专辑',
