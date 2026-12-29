@@ -14,6 +14,19 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
+## 2026-12-29 20:21 · opencode · 修拖出后波形失效并移除右上角通知
+
+- 修：`WaveformDock` 的几何时长改以 `get_waveform.durationS` 为主、`row.durationS` 兜底，播放快照只作最后兜底；停播（含拖出选区前的停播）清空引擎槽位导致 `durationS = 0` 时，选区仍绘制，单击定位与重新框选继续可用。
+- 删：右上角 `.notice` 黄色通知条及 `notice` 状态、CSS、三语 `notice.*` 键、`onSelectAll` 回调；失败只写 `console.error`，不再在界面外显。
+- 验证：`npm --prefix ui run build`、`node tools/check-i18n.mjs`、`./tools/build-app.sh`（ASIO）通过；CDP fixture 断言区域拖出后 `durationS = 0` 时选区保留、可重新框选、单击波形触发 `play(startAt)`，页面无 `.notice`；拖出停播顺序仍为 `stop → export_region → plugin:drag|start_drag`。
+- 遗留：未在真实 DAW 人工拖拽验收。
+
+## 2026-12-29 13:50 · opencode · 拖出文件/框选区域时停止播放
+
+- 改：列表行拖出改由 `App.tsx` 的 `onDragOut` 处理；`dragFilesOut`（列表行、波形顶部把手拖整文件）和 `dragRegionOut`（框选拖出）在 `start_drag` 前 `await stopForDrag()`，框选拖出在 `export_region` 前先停播。只停止真正拖出，框选与拖边界不停。
+- 验证：`npm --prefix ui run build` 通过；`./tools/build-app.sh`（ASIO）通过；Vite 渲染器临时 CDP 检查（mock IPC）断言 `stop` 完成后才调用后续命令：列表行/波形整文件 `stop → plugin:drag|start_drag`，框选 `stop → export_region → plugin:drag|start_drag`，框选与边界拖动不调用 `stop`。
+- 遗留：未在真实 DAW 人工拖拽验收（原生 OLE 循环无法用 CDP 覆盖）。
+
 ## 2026-12-25 19:15 · opencode · 打包 v0.3.5 安装包（未发布）
 
 - 改（版本 bump）：`Cargo.toml` 工作区版本、`crates/mio-app/tauri.conf.json`、`tools/check-shipped.mjs`

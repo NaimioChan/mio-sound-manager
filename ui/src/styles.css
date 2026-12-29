@@ -183,24 +183,6 @@ button {
   font-size: var(--mio-ms--1);
 }
 
-/* A transient message in the top bar. Amber rather than red: a failed reveal or
-   a superseded decode is not an alarm. */
-.notice {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 340px;
-  padding: 3px 8px;
-  border: 1px solid var(--theme-color-warning-bdr);
-  border-radius: var(--mio-radius-sm);
-  background: var(--theme-color-warning-10);
-  color: var(--theme-color-warning-text);
-  font-size: var(--mio-ms--1);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .body {
   display: grid;
   /* Cap the saved rail width when the viewport shrinks (including WebView zoom). */

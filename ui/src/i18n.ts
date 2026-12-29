@@ -8,7 +8,7 @@ import type { EditKind } from './ipc'
  * Localisation: three locales, one flat key set, no runtime dependency.
  *
  * Scope is deliberate. What is translated is the app's own chrome — labels,
- * menus, dialogs, notices. What is not: the product name, category names from the
+ * menus, dialogs. What is not: the product name, category names from the
  * index, file names, sample rates. Those are data, and a translated category name
  * would stop matching the strings the classifier stores in the database.
  *
@@ -132,7 +132,7 @@ export function categoryName(category: string): string {
 }
 
 /**
- * The words for an undoable edit, for the undo tooltip and the notice.
+ * The words for an undoable edit, for the undo tooltip.
  *
  * The backend sends the *kind* (`favorite`, `setCategory`, …), never a label: it
  * has no idea which language the window is in. The capitalisation differs by use —
