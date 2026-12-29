@@ -14,12 +14,6 @@ Shared handoff log. Newest entry on top. One entry per work session: what change
 
 ## 当前占用
 
-## 2026-12-27 19:16 · opencode · 提交并打包 v0.3.6
-
-- 改：波形拖出文件与框选区域开始时停止播放；版本号和三份 README 徽章更新到 `0.3.6`。
-- 验证：`./tools/build-app.sh` 通过；`./ui/node_modules/.bin/tauri build --features asio --bundles nsis` 通过，安装包 4.80 MiB，SHA-256 `1fdecb17a2e639e4b7c9e54b6dd226aec0c117fc4f3c6bedcfa2825a149022b8`。
-- 遗留：未安装并运行 `node tools/check-shipped.mjs 9227`，尚未做安装后 CDP 验收。
-
 ## 2026-12-25 19:15 · opencode · 打包 v0.3.5 安装包（未发布）
 
 - 改（版本 bump）：`Cargo.toml` 工作区版本、`crates/mio-app/tauri.conf.json`、`tools/check-shipped.mjs`

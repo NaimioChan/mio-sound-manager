@@ -32,8 +32,6 @@ interface Props {
   onToggleLoop: () => void
   onGain: (gain: number) => void
   onSeek: (seconds: number) => void
-  /** Stop playback once a waveform gesture becomes a drag. */
-  onDragStart: () => void
   onRegion: (region: Region | null) => void
   /**
    * Drag-out, started from the top third of the waveform: hand the selection (or
@@ -448,7 +446,6 @@ export function WaveformDock(props: Props) {
     // the only moment it can start.
     if (inGrabBand(event.clientY)) {
       event.preventDefault()
-      props.onDragStart()
       props.onDragOut(secondsAt(event.clientX))
       return
     }
@@ -456,7 +453,6 @@ export function WaveformDock(props: Props) {
     const edge = edgeAt(event.clientX, event.clientY)
     if (edge) {
       event.preventDefault()
-      props.onDragStart()
       const region = props.region
       if (!region) return
       setEdgeDrag(true)
@@ -504,7 +500,6 @@ export function WaveformDock(props: Props) {
 
     const move = (e: PointerEvent) => {
       if (!moved && Math.abs(e.clientX - startX) < DRAG_SLOP) return
-      if (!moved) props.onDragStart()
       moved = true
       const to = secondsAt(e.clientX)
       setDraft([Math.min(anchor, to), Math.max(anchor, to)])
