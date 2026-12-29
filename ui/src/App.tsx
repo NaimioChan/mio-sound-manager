@@ -2345,7 +2345,6 @@ export function App() {
               const row = active()
               if (row) void play(row, seconds)
             }}
-            onDragStart={() => void stop()}
             onRegion={changeRegion}
             onDragOut={(atSeconds) => void dragRegionOut(atSeconds)}
           />
